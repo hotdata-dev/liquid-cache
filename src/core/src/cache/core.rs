@@ -17,7 +17,11 @@ use super::{
 };
 use crate::cache::policies::{EvictionOutcome, EvictionPolicy};
 use crate::cache::utils::arrow_to_bytes;
-use crate::cache::{CacheExpression, LiquidExpr, index::ArtIndex, utils::EntryID};
+use crate::cache::{
+    CacheExpression, LiquidExpr,
+    index::{ArtIndex, Slot},
+    utils::EntryID,
+};
 use crate::cache::{CacheFull, CacheStats, EventTrace};
 use crate::sync::Arc;
 
@@ -243,13 +247,29 @@ impl Drop for VictimLease<'_> {
                 continue;
             };
             // A disk record is filed by the write that installed it.
-            if LiquidCache::charged_bytes(&slot.entry).is_none() {
-                self.cache
-                    .cache_policy
-                    .notify_insert(&victim, CachedBatchType::from(&slot.entry));
+            if LiquidCache::charged_bytes(&slot.entry).is_some() {
+                continue;
             }
+            // An entry an earlier eviction kept as it is goes back where that
+            // eviction filed it, behind the compacted entries, not among the
+            // Arrow entries still to be tried. Reached only by an eviction
+            // cancelled mid-victim, which a memory-only cache's never are
+            // today: they do not await while a victim is in hand.
+            if slot.is_kept_as_is() && self.cache.keep_victim_as_is(victim, &slot) {
+                continue;
+            }
+            self.cache.refile(victim, &slot);
         }
     }
+}
+
+/// Which of the policy's offers an insert takes its memory victims from.
+#[derive(Clone, Copy, Debug)]
+enum VictimSource {
+    /// [`CachePolicy::find_memory_victim`]: any memory entry.
+    Memory,
+    /// [`CachePolicy::find_compact_victim`]: entries already compact.
+    Compact,
 }
 
 /// Outcome of [`LiquidCache::prefetch`].
@@ -632,6 +652,9 @@ impl LiquidCache {
     ) -> Result<(), CacheFull> {
         // A write of this entry to disk, made below, for the next install.
         let mut write = None;
+        // Victims this insert tried and kept as they are: they freed nothing.
+        // Its own allowance, shared with no other insert.
+        let mut kept = 0;
         loop {
             let not_inserted =
                 match self.try_insert(entry_id, identity, batch_to_cache, write.take()) {
@@ -650,8 +673,8 @@ impl LiquidCache {
             // tier; evicting for it would only empty the cache before refusing
             // it. It goes the way of an insert into an empty cache instead.
             let new_memory_size = not_inserted.memory_usage_bytes();
-            let victims = if new_memory_size > self.config.max_memory_bytes() {
-                Vec::new()
+            let (victims, may_try) = if new_memory_size > self.config.max_memory_bytes() {
+                (Vec::new(), true)
             } else {
                 // A replacement needs room only for its growth over the slot
                 // it replaces, which is what `try_insert` reserves.
@@ -659,7 +682,34 @@ impl LiquidCache {
                     .index
                     .get(&entry_id)
                     .map_or(0, |slot| slot.entry.memory_usage_bytes());
-                self.find_memory_victims_for(new_memory_size.saturating_sub(replaced))
+                let lacking = new_memory_size.saturating_sub(replaced);
+                if kept < Self::MAX_KEPT_PER_INSERT {
+                    // Never more victims than the allowance has left, so the
+                    // insert keeps at most `MAX_KEPT_PER_INSERT` in all.
+                    let max_victims =
+                        Self::MAX_MEMORY_VICTIMS.min(Self::MAX_KEPT_PER_INSERT - kept);
+                    let victims =
+                        self.find_memory_victims_for(lacking, VictimSource::Memory, max_victims);
+                    (victims, true)
+                } else {
+                    // The allowance is spent: the oldest compact entries are
+                    // dropped. With none on offer (taken by another insert,
+                    // or a policy that does not file them apart), the memory
+                    // victims are, untried.
+                    let mut victims = self.find_memory_victims_for(
+                        lacking,
+                        VictimSource::Compact,
+                        Self::MAX_MEMORY_VICTIMS,
+                    );
+                    if victims.is_empty() {
+                        victims = self.find_memory_victims_for(
+                            lacking,
+                            VictimSource::Memory,
+                            Self::MAX_MEMORY_VICTIMS,
+                        );
+                    }
+                    (victims, false)
+                }
             };
             if victims.is_empty() {
                 // no advice, because the cache is already empty
@@ -672,33 +722,42 @@ impl LiquidCache {
                 write = written;
                 continue;
             }
-            self.evict_victims(victims).await;
+            kept += self.evict_victims(victims, may_try).await;
 
             batch_to_cache = not_inserted;
             crate::utils::yield_now_if_shuttle();
         }
     }
 
-    /// Memory victims holding enough to make room for `bytes`, at most
-    /// [`Self::MAX_MEMORY_VICTIMS`] of them, and at least one if the policy
-    /// offers any.
+    /// Memory victims from `source` holding enough to make room for `bytes`,
+    /// at most `max_victims` of them, and at least one if the policy offers
+    /// any.
     ///
     /// Victims are taken one at a time until what they hold covers what the
     /// budget lacks. A victim that transcodes in memory frees less than it
     /// holds, so the insert can come back for more; taking a fixed batch
     /// instead would evict several entries to make room for one.
-    fn find_memory_victims_for(&self, bytes: usize) -> Vec<EntryID> {
+    fn find_memory_victims_for(
+        &self,
+        bytes: usize,
+        source: VictimSource,
+        max_victims: usize,
+    ) -> Vec<EntryID> {
         let free = self
             .config
             .max_memory_bytes()
             .saturating_sub(self.budget.memory_usage_bytes());
         let mut lacking = bytes.saturating_sub(free).max(1);
         let mut victims = Vec::new();
-        while lacking > 0 && victims.len() < Self::MAX_MEMORY_VICTIMS {
+        while lacking > 0 && victims.len() < max_victims {
             let mut offered_new = false;
+            let offered = match source {
+                VictimSource::Memory => self.cache_policy.find_memory_victim(1),
+                VictimSource::Compact => self.cache_policy.find_compact_victim(1),
+            };
             // A policy may hand out more than asked; every victim it hands
             // out is off its queues, so all of them are kept.
-            for victim in self.cache_policy.find_memory_victim(1) {
+            for victim in offered {
                 if victims.contains(&victim) {
                     continue;
                 }
@@ -721,6 +780,19 @@ impl LiquidCache {
 
     /// The most memory victims one round of an insert's eviction takes.
     const MAX_MEMORY_VICTIMS: usize = 8;
+
+    /// The most victims one insert into a memory-only cache tries and keeps
+    /// as they are (see [`CachePolicy::keep_as_is`]) before it drops the
+    /// oldest compact entries instead.
+    ///
+    /// A kept victim frees nothing, so without a bound one insert tries every
+    /// Arrow entry no eviction has tried yet: the first insert after the
+    /// policy holds a compact entry would transcode most of the cache. The
+    /// bound keeps one insert's trial work to a round's worth of victims; the
+    /// backlog of untried entries drains over later inserts, this many each.
+    /// A policy that hands out more victims than asked can take an insert
+    /// past it, as it can take a round past [`Self::MAX_MEMORY_VICTIMS`].
+    const MAX_KEPT_PER_INSERT: usize = Self::MAX_MEMORY_VICTIMS;
 
     /// Create a new instance of CacheStorage.
     #[allow(clippy::too_many_arguments)]
@@ -939,9 +1011,58 @@ impl LiquidCache {
         // entry out of the policy too. An entry the policy does not know is
         // never evicted, so it is told again; a policy files a key once.
         if let Some(slot) = self.index.get(&entry_id) {
-            self.cache_policy
-                .notify_insert(&entry_id, CachedBatchType::from(&slot.entry));
+            self.refile(entry_id, &slot);
         }
+    }
+
+    /// Tell the policy again of what `slot`, the slot the index holds for
+    /// `entry_id`, is: an entry an eviction kept as it is is filed as kept,
+    /// behind the compact entries, and any other by its type. Filed by type,
+    /// a kept Arrow entry would be offered with the untried ones and dropped
+    /// ahead of older compact entries.
+    fn refile(&self, entry_id: EntryID, slot: &Slot) {
+        if slot.is_kept_as_is() && self.cache_policy.keep_as_is(&entry_id) {
+            return;
+        }
+        self.cache_policy
+            .notify_insert(&entry_id, CachedBatchType::from(&slot.entry));
+    }
+
+    /// Ask the policy to keep `victim`, whose memory entry has no smaller
+    /// form, as it is (see [`CachePolicy::keep_as_is`]). `observed` is the
+    /// slot the eviction read, already marked kept as it is.
+    ///
+    /// Returns whether the policy kept it. If it did, the policy now files the
+    /// key as a kept entry, which is right only while the index still holds
+    /// `observed`. Another write can have replaced or removed the key since
+    /// the eviction read it, and told the policy before this filed the key
+    /// over that notice. So the index is read again after the policy filed
+    /// it, and the policy told of what the key holds now; a write that lands
+    /// after this read tells the policy itself, after this did.
+    ///
+    /// Nothing in the index or the budget changes here.
+    fn keep_victim_as_is(&self, victim: EntryID, observed: &Slot) -> bool {
+        if !self.cache_policy.keep_as_is(&victim) {
+            return false;
+        }
+        match self.index.get(&victim) {
+            // Still the entry the eviction kept: filed as kept is right.
+            Some(now) if std::ptr::eq(&*now, observed) => {}
+            // A newer entry: one no eviction has tried yet, filed by its
+            // type, or one another eviction already kept, filed as kept.
+            Some(now) => self.refile(victim, &now),
+            // The key is gone, and the policy files it anyway. Taken out
+            // again; a write can have installed the key between the read and
+            // this notice, which then took that entry out of the policy too,
+            // so it is filed again, as in `drop_memory_victim`.
+            None => {
+                self.cache_policy.notify_remove(&victim);
+                if let Some(slot) = self.index.get(&victim) {
+                    self.refile(victim, &slot);
+                }
+            }
+        }
+        true
     }
 
     /// Remove `entry_id` if the index still holds it in memory.
@@ -1025,8 +1146,12 @@ impl LiquidCache {
 
     /// Evict `victims`. Victims of an eviction the caller dropped before it
     /// finished are offered to the policy again (see [`VictimLease`]).
+    ///
+    /// `may_try` is whether a memory-only cache may try a victim's smaller
+    /// form (see [`Self::evict_victim_inner`]). Returns how many victims were
+    /// kept as they are.
     #[fastrace::trace]
-    async fn evict_victims(&self, victims: Vec<EntryID>) {
+    async fn evict_victims(&self, victims: Vec<EntryID>, may_try: bool) -> usize {
         self.trace(InternalEvent::EvictionBegin {
             victims: victims.clone(),
         });
@@ -1034,29 +1159,39 @@ impl LiquidCache {
             cache: self,
             pending: victims.clone(),
         };
+        let mut kept = 0;
         if self.evict_victims_concurrently {
-            let mut evictions = futures::stream::iter(victims)
-                .map(|victim| async move {
-                    self.evict_victim_inner(victim).await;
-                    victim
-                })
-                .buffer_unordered(usize::MAX);
-            while let Some(victim) = evictions.next().await {
+            let mut evictions =
+                futures::stream::iter(victims)
+                    .map(|victim| async move {
+                        (victim, self.evict_victim_inner(victim, may_try).await)
+                    })
+                    .buffer_unordered(usize::MAX);
+            while let Some((victim, victim_kept)) = evictions.next().await {
+                kept += victim_kept;
                 lease.evicted(victim);
             }
         } else {
             for victim in victims {
-                self.evict_victim_inner(victim).await;
+                kept += self.evict_victim_inner(victim, may_try).await;
                 lease.evicted(victim);
             }
         }
+        kept
     }
 
     /// Evict `victim` to its next form, or drop it from memory when it has
     /// none the disk can take.
-    async fn evict_victim_inner(&self, victim: EntryID) {
+    ///
+    /// In a memory-only cache, `may_try` false drops a memory victim as it
+    /// is, without asking the eviction policy for a smaller form: the insert
+    /// evicting it has spent its allowance of trials that freed nothing (see
+    /// [`Self::MAX_KEPT_PER_INSERT`]).
+    ///
+    /// Returns 1 if the victim was kept as it is, and 0 otherwise.
+    async fn evict_victim_inner(&self, victim: EntryID, may_try: bool) -> usize {
         let Some(slot) = self.index.get(&victim) else {
-            return;
+            return 0;
         };
         // The rewrite is made for the identity the victim was read under. If
         // another identity takes the key over meanwhile, the rewrite still
@@ -1065,6 +1200,8 @@ impl LiquidCache {
         let observed = slot.entry.clone();
         let mut victim_entry = slot.entry.clone();
         self.trace(InternalEvent::EvictionVictim { entry: victim });
+        let memory_only = self.config.max_disk_bytes() == 0;
+        let mut kept = 0;
         loop {
             // A memory victim that the disk cannot take is dropped: dropping
             // it is the only way to free its memory, and without it a full
@@ -1073,9 +1210,15 @@ impl LiquidCache {
             //
             // With no disk tier, a Liquid victim's next step is always the
             // disk, so it is dropped before the policy serialises it for a
-            // write that cannot happen.
-            if self.config.max_disk_bytes() == 0
-                && matches!(victim_entry, CacheEntry::MemoryLiquid(_))
+            // write that cannot happen. So is an entry an earlier eviction
+            // kept as it is (below): its policy already found it no smaller
+            // form, and it is offered again only once the compacted entries
+            // ahead of it are gone. And so is any memory victim the insert
+            // may no longer try.
+            if memory_only
+                && (matches!(victim_entry, CacheEntry::MemoryLiquid(_))
+                    || slot.is_kept_as_is()
+                    || (!may_try && Self::charged_bytes(&victim_entry).is_none()))
             {
                 self.drop_memory_victim(victim, &observed);
                 break;
@@ -1083,6 +1226,41 @@ impl LiquidCache {
             let outcome = self
                 .eviction_policy
                 .evict(&victim_entry, self.metadata.lineage(&victim).as_deref());
+
+            // With no disk tier, an eviction only ever installs a memory form
+            // strictly smaller than the victim. Any other outcome frees
+            // nothing: a form as large or larger (an array Liquid does not
+            // compress) can only be installed by taking room another entry
+            // holds, which drops a newer entry to keep this one; and a write
+            // (an array Liquid cannot encode, which the policy serialises for
+            // the disk) can only fail.
+            //
+            // Such a victim is already as compact as it gets, so it ages with
+            // the compacted entries rather than be dropped ahead of them. The
+            // slot is marked first, so the eviction that next picks it drops
+            // it without trying again; the policy files it for that, or
+            // declines, and the victim is dropped now. Each victim is thus
+            // dropped, transcoded once, or kept once per slot, and a kept one
+            // is dropped the next time it is offered.
+            if memory_only && Self::charged_bytes(&victim_entry).is_none() {
+                let shrinks = matches!(
+                    &outcome,
+                    EvictionOutcome::Replace {
+                        entry,
+                        bytes_to_write: None,
+                    } if Self::charged_bytes(entry).is_none()
+                        && entry.memory_usage_bytes() < victim_entry.memory_usage_bytes()
+                );
+                if !shrinks {
+                    slot.mark_kept_as_is();
+                    if self.keep_victim_as_is(victim, &slot) {
+                        kept = 1;
+                    } else {
+                        self.drop_memory_victim(victim, &observed);
+                    }
+                    break;
+                }
+            }
 
             match outcome {
                 EvictionOutcome::Replace {
@@ -1123,6 +1301,7 @@ impl LiquidCache {
                 }
             }
         }
+        kept
     }
 
     async fn maybe_hydrate(
@@ -1857,27 +2036,1140 @@ mod tests {
         ))
     }
 
-    #[tokio::test]
-    async fn a_full_memory_only_cache_drops_old_entries_to_admit_new_ones() {
-        let budget = 1 << 20;
+    /// Run `f` on a thread of its own, and fail if it has not finished within
+    /// `secs`. An eviction that never ends spins without yielding, which no
+    /// async timeout interrupts.
+    fn within<T: Send + 'static>(
+        secs: u64,
+        what: &str,
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
+        let (done, finished) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let out = f();
+            let _ = done.send(());
+            out
+        });
+        match finished.recv_timeout(std::time::Duration::from_secs(secs)) {
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                panic!("{what} did not finish within {secs} s")
+            }
+            // Finished, or panicked: joining hands back either.
+            _ => worker
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+        }
+    }
+
+    /// The keys the index holds, sorted.
+    fn held_keys(cache: &LiquidCache) -> Vec<usize> {
+        let mut keys: Vec<usize> = cache.index().keys().into_iter().map(usize::from).collect();
+        keys.sort();
+        keys
+    }
+
+    /// Asserts that the cache holds exactly the newest of the keys inserted
+    /// in order up to `end`, and that each is the Arrow array it was inserted
+    /// as: none of them had a smaller form.
+    fn assert_holds_newest_as_arrow(cache: &LiquidCache, end: usize, what: &str) {
+        let held = held_keys(cache);
+        let first = *held.first().unwrap_or_else(|| panic!("{what}: empty"));
+        assert_eq!(
+            held,
+            (first..end).collect::<Vec<_>>(),
+            "{what}: not the newest keys"
+        );
+        cache.index().for_each(|id, slot| {
+            assert!(
+                matches!(slot.entry, CacheEntry::MemoryArrow(_)),
+                "{what}: {id:?} is {}",
+                slot.entry
+            );
+        });
+    }
+
+    /// Full at a few sizes, a memory-only cache of arrays Liquid does not
+    /// compress keeps its newest entries. Transcoding such an array grows it,
+    /// and installing the larger form would take the room of another entry:
+    /// the one just inserted, at a budget whose slack is less than the growth,
+    /// so that each insert would drop the one before it and keep the oldest.
+    #[test]
+    fn a_full_memory_only_cache_drops_old_entries_to_admit_new_ones() {
+        for below in [0usize, 300, 900, 1200] {
+            within(
+                60,
+                &format!("filling a budget {below} below 1 MiB"),
+                move || {
+                    block_on(async {
+                        let budget = (1 << 20) - below;
+                        let cache = LiquidCacheBuilder::new()
+                            .with_max_memory_bytes(budget)
+                            .with_max_disk_bytes(0)
+                            .with_eviction_policy(Box::new(TranscodeEvict))
+                            .with_cache_policy(Box::new(LiquidPolicy::new()))
+                            .build()
+                            .await;
+
+                        for k in 0..200usize {
+                            cache
+                                .insert(EntryID::from(k), 0, int64_array(4096, k as i64))
+                                .await
+                                .unwrap_or_else(|_| panic!("insert {k} was refused"));
+                            assert!(cache.budget.memory_usage_bytes() <= budget);
+                        }
+                        assert!(!cache.contains(&EntryID::from(0usize), 0));
+                        assert!(cache.contains(&EntryID::from(199usize), 0));
+                        assert_eq!(cache.budget.disk_usage_bytes(), 0);
+                        assert_holds_newest_as_arrow(&cache, 200, &format!("{below} below"));
+                        assert_memory_budget_matches_index(&cache);
+                        assert_eq!(drain_memory_victims(&cache), memory_keys(&cache));
+                    })
+                },
+            );
+        }
+    }
+
+    /// Evict calls by the Arrow array they were asked about, by address.
+    type EvictCalls = Arc<std::sync::Mutex<std::collections::HashMap<usize, usize>>>;
+
+    /// [`TranscodeEvict`], counting its calls. A test that reads the counts
+    /// keeps every array it inserted alive, so no two share an address.
+    #[derive(Debug, Default)]
+    struct CountingEvict {
+        arrow_calls: EvictCalls,
+        other_calls: Arc<AtomicUsize>,
+    }
+
+    impl EvictionPolicy for CountingEvict {
+        fn evict(&self, entry: &CacheEntry, lineage: Option<&CacheExpression>) -> EvictionOutcome {
+            match entry {
+                CacheEntry::MemoryArrow(array) => {
+                    *self
+                        .arrow_calls
+                        .lock()
+                        .unwrap()
+                        .entry(Arc::as_ptr(array) as *const () as usize)
+                        .or_default() += 1;
+                }
+                _ => {
+                    self.other_calls.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+            TranscodeEvict.evict(entry, lineage)
+        }
+    }
+
+    /// A memory-only cache evicting with a [`CountingEvict`] under `policy`.
+    async fn counted_memory_only_cache(
+        max_memory_bytes: usize,
+        concurrently: bool,
+        policy: Box<dyn CachePolicy>,
+    ) -> (Arc<LiquidCache>, CountingEvict) {
+        let counting = CountingEvict::default();
         let cache = LiquidCacheBuilder::new()
-            .with_max_memory_bytes(budget)
+            .with_max_memory_bytes(max_memory_bytes)
             .with_max_disk_bytes(0)
-            .with_eviction_policy(Box::new(TranscodeEvict))
-            .with_cache_policy(Box::new(LiquidPolicy::new()))
+            .with_eviction_policy(Box::new(CountingEvict {
+                arrow_calls: counting.arrow_calls.clone(),
+                other_calls: counting.other_calls.clone(),
+            }))
+            .with_cache_policy(policy)
+            .with_evict_victims_concurrently(concurrently)
             .build()
             .await;
+        (cache, counting)
+    }
 
-        for k in 0..200usize {
+    impl CountingEvict {
+        /// Evict calls on Arrow entries so far.
+        fn trials(&self) -> usize {
+            self.arrow_calls.lock().unwrap().values().sum()
+        }
+
+        /// Asserts that no entry was asked about more than once, and only
+        /// Arrow ones were: a kept or transcoded entry is dropped, not tried
+        /// again.
+        fn assert_at_most_once_each(&self, inserted: usize, what: &str) {
+            let calls = self.arrow_calls.lock().unwrap();
+            let total: usize = calls.values().sum();
+            assert!(
+                calls.values().all(|&n| n == 1),
+                "{what}: an entry was evicted more than once"
+            );
+            assert!(
+                total <= inserted,
+                "{what}: {total} evictions for {inserted}"
+            );
+            assert_eq!(
+                self.other_calls.load(Ordering::SeqCst),
+                0,
+                "{what}: a memory-only cache asked to evict a non-Arrow entry"
+            );
+        }
+    }
+
+    /// Small runs of values, which Liquid stores in a fraction of Arrow's
+    /// room.
+    fn compressible_array(seed: usize) -> ArrayRef {
+        Arc::new(Int64Array::from_iter_values(
+            (0..4096).map(|i| i % 7 + seed as i64),
+        ))
+    }
+
+    /// Checks one step of a cache that took compressible arrays as keys
+    /// `0..compressible`, and then arrays with no smaller form up to `newest`:
+    /// the compressible entries leave oldest first, and while any of them
+    /// remains no later entry has been dropped.
+    fn assert_compacted_entries_leave_first(
+        cache: &LiquidCache,
+        compressible: usize,
+        newest: usize,
+        what: &str,
+    ) {
+        let held = held_keys(cache);
+        let (old, new): (Vec<usize>, Vec<usize>) = held.iter().partition(|&&k| k < compressible);
+        if let Some(&first) = old.first() {
+            assert_eq!(
+                old,
+                (first..compressible).collect::<Vec<_>>(),
+                "{what}: a compacted entry left before an older one (after {newest})"
+            );
+            assert_eq!(
+                new,
+                (compressible..=newest).collect::<Vec<_>>(),
+                "{what}: an entry with no smaller form was dropped while a \
+                 compacted one remained (after {newest})"
+            );
+        }
+    }
+
+    /// A memory-only cache full of compacted entries goes on to cache arrays
+    /// that do not compress. Those are as compact as they get, so they age
+    /// behind the compacted entries: the compacted ones leave first, oldest
+    /// first, and then the rest, oldest first.
+    #[test]
+    fn incompressible_entries_age_behind_compacted_ones() {
+        for concurrently in [false, true] {
+            within(120, "the mixed fill", move || {
+                block_on(async {
+                    let what = format!("concurrently={concurrently}");
+                    let budget = (1 << 20) - 300;
+                    let (cache, counting) = counted_memory_only_cache(
+                        budget,
+                        concurrently,
+                        Box::new(LiquidPolicy::new()),
+                    )
+                    .await;
+                    let mut kept = Vec::new();
+                    for k in 0..400usize {
+                        let array = compressible_array(k);
+                        kept.push(array.clone());
+                        cache.insert(EntryID::from(k), 0, array).await.unwrap();
+                    }
+                    for k in 400..600usize {
+                        let array = int64_array(4096, k as i64);
+                        kept.push(array.clone());
+                        cache.insert(EntryID::from(k), 0, array).await.unwrap();
+                        assert!(cache.budget.memory_usage_bytes() <= budget);
+                        assert_compacted_entries_leave_first(&cache, 400, k, &what);
+                        assert_newest_suffix(&cache, k, &what);
+                    }
+
+                    assert_holds_newest_as_arrow(&cache, 600, &what);
+                    assert_memory_budget_matches_index(&cache);
+                    assert_eq!(drain_memory_victims(&cache), memory_keys(&cache));
+                    counting.assert_at_most_once_each(600, &what);
+                })
+            });
+        }
+    }
+
+    /// With nothing compacted to age behind, an entry with no smaller form is
+    /// dropped when picked: an insert tries one entry, not every one in the
+    /// cache, and the cache keeps its newest entries.
+    #[test]
+    fn a_cache_of_incompressible_entries_tries_each_once() {
+        for concurrently in [false, true] {
+            for below in [0usize, 300, 1200] {
+                within(60, "the incompressible fill", move || {
+                    block_on(async {
+                        let what = format!("concurrently={concurrently} below={below}");
+                        let (cache, counting) = counted_memory_only_cache(
+                            (1 << 20) - below,
+                            concurrently,
+                            Box::new(LiquidPolicy::new()),
+                        )
+                        .await;
+                        let mut kept = Vec::new();
+                        for k in 0..200usize {
+                            let array = int64_array(4096, k as i64);
+                            kept.push(array.clone());
+                            cache.insert(EntryID::from(k), 0, array).await.unwrap();
+                        }
+
+                        assert_holds_newest_as_arrow(&cache, 200, &what);
+                        assert_memory_budget_matches_index(&cache);
+                        assert_eq!(drain_memory_victims(&cache), memory_keys(&cache));
+                        counting.assert_at_most_once_each(200, &what);
+                    })
+                });
+            }
+        }
+    }
+
+    /// An array of a type Liquid cannot encode has no smaller form either:
+    /// the policy serialises it for a disk a memory-only cache does not have.
+    /// It ages behind the compacted entries like an array that does not
+    /// compress, and nothing is written.
+    #[test]
+    fn unencodable_entries_age_behind_compacted_ones() {
+        for concurrently in [false, true] {
+            within(120, "the unencodable fill", move || {
+                block_on(async {
+                    let what = format!("concurrently={concurrently}");
+                    let unencodable = |k: usize| -> ArrayRef {
+                        Arc::new(arrow::array::BooleanArray::from_iter(
+                            (0..262_144usize).map(|i| Some((i * 31 + k).is_multiple_of(3))),
+                        ))
+                    };
+                    assert!(
+                        crate::liquid_array::LiquidArray::from_arrow_array(&unencodable(0))
+                            .is_err(),
+                        "Liquid encodes booleans now; pick another type"
+                    );
+                    let budget = (1 << 20) - 300;
+                    let (cache, counting) = counted_memory_only_cache(
+                        budget,
+                        concurrently,
+                        Box::new(LiquidPolicy::new()),
+                    )
+                    .await;
+                    let mut kept = Vec::new();
+                    for k in 0..100usize {
+                        let array = compressible_array(k);
+                        kept.push(array.clone());
+                        cache.insert(EntryID::from(k), 0, array).await.unwrap();
+                    }
+                    cache.consume_event_trace();
+                    for k in 100..300usize {
+                        let array = unencodable(k);
+                        kept.push(array.clone());
+                        cache.insert(EntryID::from(k), 0, array).await.unwrap();
+                        assert!(cache.budget.memory_usage_bytes() <= budget);
+                        assert_compacted_entries_leave_first(&cache, 100, k, &what);
+                    }
+
+                    let trace = format!("{:?}", cache.consume_event_trace());
+                    assert!(!trace.contains("event=io_write"), "{what}: {trace}");
+                    assert_holds_newest_as_arrow(&cache, 300, &what);
+                    assert_memory_budget_matches_index(&cache);
+                    assert_eq!(drain_memory_victims(&cache), memory_keys(&cache));
+                    counting.assert_at_most_once_each(300, &what);
+                })
+            });
+        }
+    }
+
+    /// A policy that files keys first in, first out, and leaves
+    /// [`CachePolicy::keep_as_is`] to its default.
+    #[derive(Debug, Default)]
+    struct FifoPolicy {
+        queue: std::sync::Mutex<std::collections::VecDeque<EntryID>>,
+    }
+
+    impl CachePolicy for FifoPolicy {
+        fn find_memory_victim(&self, cnt: usize) -> Vec<EntryID> {
+            let mut queue = self.queue.lock().unwrap();
+            (0..cnt).map_while(|_| queue.pop_front()).collect()
+        }
+
+        fn notify_insert(&self, entry_id: &EntryID, _batch_type: CachedBatchType) {
+            let mut queue = self.queue.lock().unwrap();
+            queue.retain(|k| k != entry_id);
+            queue.push_back(*entry_id);
+        }
+
+        fn notify_remove(&self, entry_id: &EntryID) {
+            self.queue.lock().unwrap().retain(|k| k != entry_id);
+        }
+    }
+
+    /// A policy that does not keep victims has each one with no smaller form
+    /// dropped when picked, once tried.
+    #[test]
+    fn a_policy_that_does_not_keep_victims_has_them_dropped() {
+        for concurrently in [false, true] {
+            within(60, "the fill under a FIFO policy", move || {
+                block_on(async {
+                    let what = format!("concurrently={concurrently}");
+                    let budget = (1 << 20) - 300;
+                    let (cache, counting) = counted_memory_only_cache(
+                        budget,
+                        concurrently,
+                        Box::<FifoPolicy>::default(),
+                    )
+                    .await;
+                    let mut kept = Vec::new();
+                    for k in 0..250usize {
+                        let array = if k < 50 {
+                            compressible_array(k)
+                        } else {
+                            int64_array(4096, k as i64)
+                        };
+                        kept.push(array.clone());
+                        cache.insert(EntryID::from(k), 0, array).await.unwrap();
+                        assert!(cache.budget.memory_usage_bytes() <= budget);
+                    }
+
+                    assert!(cache.contains(&EntryID::from(249usize), 0), "{what}");
+                    assert!(!cache.contains(&EntryID::from(50usize), 0), "{what}");
+                    let mut kept_as_is = 0;
+                    cache.index().for_each(|_, slot| {
+                        kept_as_is += usize::from(slot.is_kept_as_is());
+                    });
+                    assert_eq!(kept_as_is, 0, "{what}: a declined victim stayed");
+                    assert_memory_budget_matches_index(&cache);
+                    assert_eq!(drain_memory_victims(&cache), memory_keys(&cache));
+                    counting.assert_at_most_once_each(250, &what);
+                })
+            });
+        }
+    }
+
+    /// With a disk tier, an Arrow array that grows when transcoded still goes
+    /// Arrow, Liquid, disk: the memory-only rule does not apply.
+    #[tokio::test]
+    async fn with_a_disk_tier_incompressible_entries_still_spill() {
+        let one = CacheEntry::memory_arrow(int64_array(4096, 0)).memory_usage_bytes();
+        let policy = CompactCalls::offering(true);
+        let compact_calls = policy.calls.clone();
+        let cache = LiquidCacheBuilder::new()
+            .with_max_memory_bytes(4 * one + 100)
+            .with_max_disk_bytes(1 << 22)
+            .with_eviction_policy(Box::new(TranscodeEvict))
+            .with_cache_policy(Box::new(policy))
+            .build()
+            .await;
+        for k in 0..10usize {
             cache
                 .insert(EntryID::from(k), 0, int64_array(4096, k as i64))
                 .await
-                .unwrap_or_else(|_| panic!("insert {k} was refused"));
-            assert!(cache.budget.memory_usage_bytes() <= budget);
+                .unwrap();
         }
-        assert!(!cache.contains(&EntryID::from(0usize), 0));
-        assert!(cache.contains(&EntryID::from(199usize), 0));
-        assert_eq!(cache.budget.disk_usage_bytes(), 0);
+
+        let trace = format!("{:?}", cache.consume_event_trace());
+        // The write is of the Liquid form: the eviction transcoded the
+        // victim, found no room to install it, and spilled it.
+        let expected = [
+            "event=eviction_victim entry=0",
+            "event=io_write entry=0 kind=DiskLiquid",
+            "event=insert_success entry=0 kind=DiskLiquid",
+        ];
+        let mut lines = trace.lines();
+        for step in expected {
+            assert!(
+                lines.any(|line| line.starts_with(step)),
+                "missing {step:?} in order in {trace}"
+            );
+        }
+        assert_eq!(held_keys(&cache), (0..10).collect::<Vec<_>>());
+        assert!(matches!(
+            cache.index().get(&EntryID::from(0usize)).unwrap().entry,
+            CacheEntry::DiskLiquid { .. }
+        ));
+        cache.index().for_each(|id, slot| {
+            assert!(!slot.is_kept_as_is(), "{id:?} was kept as it is");
+        });
+        assert_eq!(
+            compact_calls.load(Ordering::SeqCst),
+            0,
+            "an insert with a disk tier spent its allowance of kept victims"
+        );
+        assert_memory_budget_matches_index(&cache);
+    }
+
+    type KeepHook = Box<dyn FnOnce() + Send>;
+
+    /// A [`LiquidPolicy`] that runs a hook once, when asked to keep a victim
+    /// and before it files it.
+    struct HookBeforeKeep {
+        inner: LiquidPolicy,
+        hook: Arc<std::sync::Mutex<Option<KeepHook>>>,
+    }
+
+    impl std::fmt::Debug for HookBeforeKeep {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("HookBeforeKeep").finish()
+        }
+    }
+
+    impl CachePolicy for HookBeforeKeep {
+        fn find_memory_victim(&self, cnt: usize) -> Vec<EntryID> {
+            self.inner.find_memory_victim(cnt)
+        }
+
+        fn notify_insert(&self, entry_id: &EntryID, batch_type: CachedBatchType) {
+            self.inner.notify_insert(entry_id, batch_type);
+        }
+
+        fn keep_as_is(&self, entry_id: &EntryID) -> bool {
+            let hook = self.hook.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+            self.inner.keep_as_is(entry_id)
+        }
+
+        fn notify_remove(&self, entry_id: &EntryID) {
+            self.inner.notify_remove(entry_id);
+        }
+    }
+
+    /// A memory-only cache under [`HookBeforeKeep`] holding one Liquid entry,
+    /// key 0, for a kept victim to be filed behind, and an Arrow array that
+    /// does not compress, key 1.
+    async fn cache_keeping_through_hook() -> (
+        Arc<LiquidCache>,
+        Arc<std::sync::Mutex<Option<KeepHook>>>,
+        EntryID,
+        EntryID,
+    ) {
+        let hook = Arc::new(std::sync::Mutex::new(None::<KeepHook>));
+        let cache = LiquidCacheBuilder::new()
+            .with_max_memory_bytes(1 << 20)
+            .with_max_disk_bytes(0)
+            .with_eviction_policy(Box::new(TranscodeEvict))
+            .with_cache_policy(Box::new(HookBeforeKeep {
+                inner: LiquidPolicy::new(),
+                hook: hook.clone(),
+            }))
+            .build()
+            .await;
+        let (liquid, arrow) = (EntryID::from(0usize), EntryID::from(1usize));
+        cache
+            .insert_inner(liquid, 0, liquid_entry(&compressible_array(0)))
+            .await
+            .unwrap();
+        cache.insert(arrow, 0, int64_array(4096, 1)).await.unwrap();
+        (cache, hook, liquid, arrow)
+    }
+
+    /// An eviction keeps a victim as it is while a write replaces the key and
+    /// tells the policy first. The policy then files the newer entry as kept,
+    /// behind the compacted ones; the eviction must file it again as what it
+    /// is, an Arrow entry no eviction has tried.
+    #[tokio::test]
+    async fn a_key_written_again_while_its_victim_is_kept_stays_evictable() {
+        let (cache, hook, liquid, key) = cache_keeping_through_hook().await;
+        let writer = Arc::clone(&cache);
+        let newer = int64_array(4096, 2);
+        let installed = newer.clone();
+        *hook.lock().unwrap() = Some(Box::new(move || {
+            let Ok(Orphan(None)) =
+                writer.try_insert(key, 0, CacheEntry::memory_arrow(installed), None)
+            else {
+                panic!("the write was refused or displaced a disk record");
+            };
+        }));
+
+        cache.evict_victim_inner(key, true).await;
+
+        assert!(hook.lock().unwrap().is_none(), "the hook never ran");
+        let slot = cache.index().get(&key).expect("the newer entry is cached");
+        assert!(matches!(&slot.entry, CacheEntry::MemoryArrow(a) if Arc::ptr_eq(a, &newer)));
+        assert!(!slot.is_kept_as_is(), "the newer entry was marked kept");
+        // Arrow entries are offered before Liquid ones.
+        assert_eq!(cache.cache_policy.find_memory_victim(1), vec![key]);
+        assert_eq!(cache.cache_policy.find_memory_victim(1), vec![liquid]);
+        assert_memory_budget_matches_index(&cache);
+    }
+
+    /// An eviction keeps a victim as it is while the key is dropped. The
+    /// policy, filing the key after the drop told it, must not be left
+    /// offering a key the index does not hold.
+    #[tokio::test]
+    async fn a_key_dropped_while_its_victim_is_kept_is_not_offered() {
+        let (cache, hook, liquid, key) = cache_keeping_through_hook().await;
+        let dropper = Arc::clone(&cache);
+        let observed = cache.index().get(&key).unwrap().entry.clone();
+        *hook.lock().unwrap() = Some(Box::new(move || {
+            dropper.drop_memory_victim(key, &observed);
+        }));
+
+        cache.evict_victim_inner(key, true).await;
+
+        assert!(hook.lock().unwrap().is_none(), "the hook never ran");
+        assert!(cache.index().get(&key).is_none());
+        assert_eq!(drain_memory_victims(&cache), vec![liquid]);
+        assert_memory_budget_matches_index(&cache);
+    }
+
+    /// An eviction keeps a victim as it is, and the key is held unchanged:
+    /// the victim is filed behind the compacted entry, and when picked again
+    /// it is dropped without another try.
+    #[tokio::test]
+    async fn a_kept_victim_is_dropped_untried_when_picked_again() {
+        let (cache, counting) =
+            counted_memory_only_cache(1 << 20, false, Box::new(LiquidPolicy::new())).await;
+        let (liquid, key) = (EntryID::from(0usize), EntryID::from(1usize));
+        cache
+            .insert_inner(liquid, 0, liquid_entry(&compressible_array(0)))
+            .await
+            .unwrap();
+        let array = int64_array(4096, 1);
+        cache.insert(key, 0, array.clone()).await.unwrap();
+        // Off the queue, as a victim handed out.
+        assert_eq!(cache.cache_policy.find_memory_victim(1), vec![key]);
+
+        cache.evict_victim_inner(key, true).await;
+        let slot = cache.index().get(&key).expect("a kept victim stays cached");
+        assert!(slot.is_kept_as_is());
+        drop(slot);
+        assert_eq!(cache.cache_policy.find_memory_victim(1), vec![liquid]);
+        assert_eq!(cache.cache_policy.find_memory_victim(1), vec![key]);
+
+        cache.evict_victim_inner(key, true).await;
+        assert!(cache.index().get(&key).is_none(), "a kept victim stayed");
+        counting.assert_at_most_once_each(1, "picked twice");
+        assert_memory_budget_matches_index(&cache);
+    }
+
+    /// An eviction a caller dropped files its unfinished victims again. One
+    /// an earlier eviction kept as it is goes back behind the compacted
+    /// entries, not ahead of them among the Arrow entries.
+    #[tokio::test]
+    async fn an_unfinished_kept_victim_is_filed_as_kept() {
+        let cache = memory_only_cache(1 << 20).await;
+        let (liquid, key) = (EntryID::from(0usize), EntryID::from(1usize));
+        cache
+            .insert_inner(liquid, 0, liquid_entry(&compressible_array(0)))
+            .await
+            .unwrap();
+        cache.insert(key, 0, int64_array(4096, 1)).await.unwrap();
+        cache.index().get(&key).unwrap().mark_kept_as_is();
+        assert_eq!(cache.cache_policy.find_memory_victim(1), vec![key]);
+
+        drop(VictimLease {
+            cache: &cache,
+            pending: vec![key],
+        });
+
+        assert_eq!(cache.cache_policy.find_memory_victim(1), vec![liquid]);
+        assert_eq!(cache.cache_policy.find_memory_victim(1), vec![key]);
+    }
+
+    /// A [`LiquidPolicy`] that counts calls of
+    /// [`CachePolicy::find_compact_victim`], and answers them only if
+    /// `offer` is set: unset, it is a policy that keeps victims as they are
+    /// but does not offer them apart.
+    #[derive(Debug)]
+    struct CompactCalls {
+        inner: LiquidPolicy,
+        calls: Arc<AtomicUsize>,
+        keeps: Arc<AtomicUsize>,
+        offer: bool,
+    }
+
+    impl CompactCalls {
+        fn offering(offer: bool) -> Self {
+            Self {
+                inner: LiquidPolicy::new(),
+                calls: Arc::default(),
+                keeps: Arc::default(),
+                offer,
+            }
+        }
+    }
+
+    impl CachePolicy for CompactCalls {
+        fn find_memory_victim(&self, cnt: usize) -> Vec<EntryID> {
+            self.inner.find_memory_victim(cnt)
+        }
+
+        fn find_disk_victim(&self, cnt: usize) -> Vec<EntryID> {
+            self.inner.find_disk_victim(cnt)
+        }
+
+        fn notify_insert(&self, entry_id: &EntryID, batch_type: CachedBatchType) {
+            self.inner.notify_insert(entry_id, batch_type);
+        }
+
+        fn keep_as_is(&self, entry_id: &EntryID) -> bool {
+            let kept = self.inner.keep_as_is(entry_id);
+            if kept {
+                self.keeps.fetch_add(1, Ordering::SeqCst);
+            }
+            kept
+        }
+
+        fn find_compact_victim(&self, cnt: usize) -> Vec<EntryID> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.offer {
+                self.inner.find_compact_victim(cnt)
+            } else {
+                Vec::new()
+            }
+        }
+
+        fn notify_remove(&self, entry_id: &EntryID) {
+            self.inner.notify_remove(entry_id);
+        }
+    }
+
+    /// Asserts that the cache holds exactly the newest keys inserted, up to
+    /// `newest`: whatever left, left oldest first.
+    fn assert_newest_suffix(cache: &LiquidCache, newest: usize, what: &str) {
+        let held = held_keys(cache);
+        let first = *held.first().unwrap_or_else(|| panic!("{what}: empty"));
+        assert_eq!(
+            held,
+            (first..=newest).collect::<Vec<_>>(),
+            "{what}: not the newest keys after {newest}"
+        );
+    }
+
+    /// The first insert after a memory-only cache holds a compacted entry
+    /// meets a cache full of Arrow entries no eviction has tried, none of
+    /// which compresses. It tries at most `MAX_KEPT_PER_INSERT` of them and
+    /// then drops the oldest compact entries; later inserts work through the
+    /// rest the same way, until each tries only the entry inserted before it.
+    #[test]
+    fn one_insert_tries_a_bounded_number_of_victims() {
+        const K: usize = LiquidCache::MAX_KEPT_PER_INSERT;
+        for concurrently in [false, true] {
+            within(120, "the capped fill", move || {
+                block_on(async {
+                    let what = format!("concurrently={concurrently}");
+                    let (cache, counting) = counted_memory_only_cache(
+                        4 << 20,
+                        concurrently,
+                        Box::new(LiquidPolicy::new()),
+                    )
+                    .await;
+                    let mut kept = Vec::new();
+                    let mut k = 0usize;
+                    let mut insert = |cache: Arc<LiquidCache>, array: ArrayRef, k: usize| {
+                        kept.push(array.clone());
+                        async move { cache.insert(EntryID::from(k), 0, array).await.unwrap() }
+                    };
+                    for _ in 0..8 {
+                        insert(cache.clone(), compressible_array(k), k).await;
+                        k += 1;
+                    }
+                    while counting.trials() == 0 {
+                        insert(cache.clone(), int64_array(4096, k as i64), k).await;
+                        k += 1;
+                    }
+                    // The Arrow entries untried when the first eviction ran:
+                    // the compressible ones transcode first, one an insert,
+                    // and the first keep starts the backlog.
+                    let backlog = held_keys(&cache).len();
+                    // From then, each insert tries K and adds one, so the
+                    // backlog falls by K - 1 an insert.
+                    let drains_in = backlog.div_ceil(K - 1) + 1;
+                    let mut first_keep = None;
+                    for step in 0..300usize {
+                        let before = counting.trials();
+                        insert(cache.clone(), int64_array(4096, k as i64), k).await;
+                        let tried = counting.trials() - before;
+                        assert!(tried <= K, "{what}: insert {k} tried {tried}");
+                        if tried > 1 {
+                            first_keep.get_or_insert(step);
+                        }
+                        if first_keep.is_some_and(|first| step >= first + drains_in) {
+                            assert!(
+                                tried <= 1,
+                                "{what}: insert {k} tried {tried} with the backlog of \
+                                 {backlog} drained"
+                            );
+                        }
+                        assert_newest_suffix(&cache, k, &what);
+                        k += 1;
+                    }
+
+                    assert!(first_keep.is_some(), "{what}: no insert reached the cap");
+                    assert_memory_budget_matches_index(&cache);
+                    assert_eq!(drain_memory_victims(&cache), memory_keys(&cache));
+                    counting.assert_at_most_once_each(k, &what);
+                })
+            });
+        }
+    }
+
+    /// A backlog of untried Arrow entries where every tenth is an array
+    /// Liquid compresses, so an insert spends its allowance on the nine
+    /// between them. The cap on trials that free nothing leaves no
+    /// compressible entry untried for good: once the backlog drained, every
+    /// one but the newest is held in Liquid form, and entries leave oldest
+    /// first throughout.
+    #[test]
+    fn a_capped_backlog_still_compacts_what_compresses() {
+        for concurrently in [false, true] {
+            within(120, "the alternating fill", move || {
+                block_on(async {
+                    let what = format!("concurrently={concurrently}");
+                    let policy = CompactCalls::offering(true);
+                    let compact_calls = policy.calls.clone();
+                    let (cache, counting) =
+                        counted_memory_only_cache(2 << 20, concurrently, Box::new(policy)).await;
+                    let mut kept = Vec::new();
+                    let array = |k: usize| {
+                        if k.is_multiple_of(10) {
+                            compressible_array(k)
+                        } else {
+                            int64_array(4096, k as i64)
+                        }
+                    };
+                    let mut k = 0usize;
+                    while counting.trials() == 0 {
+                        let a = array(k);
+                        kept.push(a.clone());
+                        cache.insert(EntryID::from(k), 0, a).await.unwrap();
+                        k += 1;
+                    }
+                    let backlog = held_keys(&cache).len();
+                    for _ in 0..backlog + 200 {
+                        let a = array(k);
+                        kept.push(a.clone());
+                        cache.insert(EntryID::from(k), 0, a).await.unwrap();
+                        assert_newest_suffix(&cache, k, &what);
+                        k += 1;
+                    }
+
+                    assert!(
+                        compact_calls.load(Ordering::SeqCst) > 0,
+                        "{what}: no insert reached the cap"
+                    );
+                    let newest = k - 1;
+                    cache.index().for_each(|id, slot| {
+                        let id = usize::from(*id);
+                        if id.is_multiple_of(10) && id != newest {
+                            assert!(
+                                matches!(slot.entry, CacheEntry::MemoryLiquid(_)),
+                                "{what}: compressible {id} is still {}",
+                                slot.entry
+                            );
+                        }
+                    });
+                    assert_memory_budget_matches_index(&cache);
+                    assert_eq!(drain_memory_victims(&cache), memory_keys(&cache));
+                    counting.assert_at_most_once_each(k, &what);
+                })
+            });
+        }
+    }
+
+    /// A policy that keeps victims as they are but offers no compact ones:
+    /// once an insert spent its allowance, it drops memory victims untried,
+    /// and still finishes having tried no more than the allowance.
+    #[test]
+    fn a_policy_without_compact_victims_still_bounds_an_insert() {
+        const K: usize = LiquidCache::MAX_KEPT_PER_INSERT;
+        for concurrently in [false, true] {
+            within(120, "the fill without compact victims", move || {
+                block_on(async {
+                    let what = format!("concurrently={concurrently}");
+                    let policy = CompactCalls::offering(false);
+                    let calls = policy.calls.clone();
+                    let (cache, counting) =
+                        counted_memory_only_cache(2 << 20, concurrently, Box::new(policy)).await;
+                    let mut kept = Vec::new();
+                    for k in 0..300usize {
+                        let array = if k < 8 {
+                            compressible_array(k)
+                        } else {
+                            int64_array(4096, k as i64)
+                        };
+                        kept.push(array.clone());
+                        let before = counting.trials();
+                        cache.insert(EntryID::from(k), 0, array).await.unwrap();
+                        let tried = counting.trials() - before;
+                        assert!(tried <= K, "{what}: insert {k} tried {tried}");
+                    }
+
+                    assert!(calls.load(Ordering::SeqCst) > 0, "{what}: never capped");
+                    assert!(cache.contains(&EntryID::from(299usize), 0), "{what}");
+                    assert_memory_budget_matches_index(&cache);
+                    assert_eq!(drain_memory_victims(&cache), memory_keys(&cache));
+                    counting.assert_at_most_once_each(300, &what);
+                })
+            });
+        }
+    }
+
+    /// Install a newer entry under `key` as another writer would, and have
+    /// another eviction keep it as it is: marked, and filed as kept.
+    fn install_kept(cache: &LiquidCache, key: EntryID, array: ArrayRef) {
+        let Ok(Orphan(None)) = cache.try_insert(key, 0, CacheEntry::memory_arrow(array), None)
+        else {
+            panic!("the write was refused or displaced a disk record");
+        };
+        cache.index().get(&key).unwrap().mark_kept_as_is();
+        assert!(cache.cache_policy.keep_as_is(&key));
+    }
+
+    /// An eviction keeps a victim as it is while a write replaces the key and
+    /// another eviction keeps that newer entry too. Filing it again by its
+    /// type would put a kept entry among the untried Arrow ones, ahead of
+    /// older compact entries; it stays filed as kept.
+    #[tokio::test]
+    async fn a_newer_entry_already_kept_stays_filed_as_kept() {
+        let (cache, hook, liquid, key) = cache_keeping_through_hook().await;
+        let writer = Arc::clone(&cache);
+        *hook.lock().unwrap() = Some(Box::new(move || {
+            install_kept(&writer, key, int64_array(4096, 2));
+        }));
+
+        cache.evict_victim_inner(key, true).await;
+
+        assert!(hook.lock().unwrap().is_none(), "the hook never ran");
+        assert!(cache.index().get(&key).unwrap().is_kept_as_is());
+        assert_eq!(cache.cache_policy.find_memory_victim(1), vec![liquid]);
+        assert_eq!(cache.cache_policy.find_memory_victim(1), vec![key]);
+        assert_memory_budget_matches_index(&cache);
+    }
+
+    /// A victim's drop tells the policy of the removal after a write already
+    /// installed the key again and an eviction kept that entry. The drop files
+    /// the newer entry again, as kept, not as an untried Arrow entry.
+    #[tokio::test]
+    async fn a_drop_refiles_a_kept_newer_entry_as_kept() {
+        let hook = Arc::new(std::sync::Mutex::new(None::<BeforeRemoveHook>));
+        let cache = Arc::new(
+            LiquidCacheBuilder::new()
+                .with_max_memory_bytes(1 << 20)
+                .with_max_disk_bytes(0)
+                .with_cache_policy(Box::new(HookBeforeRemove {
+                    inner: LiquidPolicy::new(),
+                    hook: hook.clone(),
+                }))
+                .build()
+                .await,
+        );
+        let (liquid, key) = (EntryID::from(0usize), EntryID::from(1usize));
+        cache
+            .insert_inner(liquid, 0, liquid_entry(&compressible_array(0)))
+            .await
+            .unwrap();
+        cache.insert(key, 0, int64_array(4096, 1)).await.unwrap();
+        let observed = cache.index().get(&key).unwrap().entry.clone();
+        let writer = Arc::clone(&cache);
+        *hook.lock().unwrap() = Some(Box::new(move || {
+            install_kept(&writer, key, int64_array(4096, 2));
+        }));
+
+        cache.drop_memory_victim(key, &observed);
+
+        assert!(hook.lock().unwrap().is_none(), "the hook never ran");
+        assert!(cache.index().get(&key).unwrap().is_kept_as_is());
+        assert_eq!(cache.cache_policy.find_memory_victim(1), vec![liquid]);
+        assert_eq!(cache.cache_policy.find_memory_victim(1), vec![key]);
+        assert_memory_budget_matches_index(&cache);
+    }
+
+    /// A [`LiquidPolicy`] that, on the `park_at`th victim it keeps, takes
+    /// every compact entry off its queues and parks it, as a concurrent
+    /// insert holding them as its victims would.
+    #[derive(Debug)]
+    struct ParkCompactAtKeep {
+        inner: LiquidPolicy,
+        keeps: AtomicUsize,
+        park_at: usize,
+        parked: Arc<std::sync::Mutex<Vec<EntryID>>>,
+    }
+
+    impl CachePolicy for ParkCompactAtKeep {
+        fn find_memory_victim(&self, cnt: usize) -> Vec<EntryID> {
+            self.inner.find_memory_victim(cnt)
+        }
+
+        fn notify_insert(&self, entry_id: &EntryID, batch_type: CachedBatchType) {
+            self.inner.notify_insert(entry_id, batch_type);
+        }
+
+        fn keep_as_is(&self, entry_id: &EntryID) -> bool {
+            let kept = self.inner.keep_as_is(entry_id);
+            if kept && self.keeps.fetch_add(1, Ordering::SeqCst) + 1 == self.park_at {
+                let taken = self.inner.find_compact_victim(1 << 16);
+                self.parked.lock().unwrap().extend(taken);
+            }
+            kept
+        }
+
+        fn find_compact_victim(&self, cnt: usize) -> Vec<EntryID> {
+            self.inner.find_compact_victim(cnt)
+        }
+
+        fn notify_remove(&self, entry_id: &EntryID) {
+            self.inner.notify_remove(entry_id);
+        }
+    }
+
+    /// An insert spends its allowance of kept victims just as another insert
+    /// takes every compact entry. With none on offer, it drops the oldest
+    /// untried Arrow entry as it is, and finishes having tried no more than
+    /// the allowance.
+    #[tokio::test]
+    async fn a_spent_allowance_with_no_compact_entry_drops_an_arrow_entry_untried() {
+        const K: usize = LiquidCache::MAX_KEPT_PER_INSERT;
+        let parked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (cache, counting) = counted_memory_only_cache(
+            1 << 20,
+            false,
+            Box::new(ParkCompactAtKeep {
+                inner: LiquidPolicy::new(),
+                keeps: AtomicUsize::new(0),
+                park_at: K,
+                parked: parked.clone(),
+            }),
+        )
+        .await;
+        let mut kept = vec![compressible_array(0)];
+        cache
+            .insert(EntryID::from(0usize), 0, kept[0].clone())
+            .await
+            .unwrap();
+        let mut k = 1usize;
+        // Fill until the compressible entry has been transcoded.
+        while counting.trials() == 0 {
+            let array = int64_array(4096, k as i64);
+            kept.push(array.clone());
+            cache.insert(EntryID::from(k), 0, array).await.unwrap();
+            k += 1;
+        }
+        assert!(parked.lock().unwrap().is_empty());
+        // The oldest untried Arrow entry, after the K the insert keeps.
+        let untried = EntryID::from(1 + K);
+        assert!(cache.contains(&untried, 0));
+
+        let array = int64_array(4096, k as i64);
+        kept.push(array.clone());
+        let before = counting.trials();
+        cache.insert(EntryID::from(k), 0, array).await.unwrap();
+
+        assert_eq!(
+            counting.trials() - before,
+            K,
+            "the insert tried other than K"
+        );
+        assert_eq!(
+            parked.lock().unwrap().len(),
+            K + 1,
+            "no compact entry was parked"
+        );
+        assert!(cache.contains(&EntryID::from(k), 0));
+        assert!(
+            !cache.contains(&untried, 0),
+            "the untried entry was not dropped"
+        );
+        counting.assert_at_most_once_each(k + 1, "fallback");
+        assert_memory_budget_matches_index(&cache);
+
+        // The parked victims go back, as the other insert's lease would.
+        for victim in parked.lock().unwrap().drain(..) {
+            if let Some(slot) = cache.index().get(&victim) {
+                cache.refile(victim, &slot);
+            }
+        }
+        assert_eq!(drain_memory_victims(&cache), memory_keys(&cache));
+    }
+
+    /// Many writers on a few keys of a full memory-only cache, a share of
+    /// them caching arrays that compress, so evictions keep entries as they
+    /// are while others replace and drop the same keys. Afterwards the budget
+    /// charges exactly what the index holds, and the policy offers exactly
+    /// the entries the index holds in memory.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn overlapping_writes_that_keep_victims_keep_the_policy_matching_the_index() {
+        let policy = CompactCalls::offering(true);
+        let keeps = policy.keeps.clone();
+        let cache = Arc::new(
+            LiquidCacheBuilder::new()
+                .with_max_memory_bytes(256 << 10)
+                .with_max_disk_bytes(0)
+                .with_eviction_policy(Box::new(TranscodeEvict))
+                .with_cache_policy(Box::new(policy))
+                .build()
+                .await,
+        );
+        let mut tasks = Vec::new();
+        for writer in 0..16usize {
+            let cache = Arc::clone(&cache);
+            tasks.push(tokio::spawn(async move {
+                for round in 0..400usize {
+                    let key = EntryID::from((writer * 3 + round) % 24);
+                    let array = if (writer + round).is_multiple_of(4) {
+                        compressible_array(writer * 1000 + round)
+                    } else {
+                        int64_array(4096, (writer * 1000 + round) as i64)
+                    };
+                    let _ = cache.insert(key, (round % 2) as u64, array).await;
+                    tokio::task::yield_now().await;
+                }
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap();
+        }
+
+        assert!(
+            keeps.load(Ordering::SeqCst) > 0,
+            "no eviction kept a victim"
+        );
+        assert_memory_budget_matches_index(&cache);
+        assert_eq!(drain_memory_victims(&cache), memory_keys(&cache));
+    }
+
+    /// How long one insert takes, and how many entries it tries, when the
+    /// first entry is compacted into a memory-only cache otherwise full of
+    /// Arrow entries no eviction has tried and none of which compresses. An
+    /// insert tries at most `MAX_KEPT_PER_INSERT` of them. Run with
+    /// `--release --ignored --nocapture`.
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn measure_the_trial_cascade_of_one_insert() {
+        block_on(async {
+            let budget = 256 << 20;
+            let (cache, counting) =
+                counted_memory_only_cache(budget, true, Box::new(LiquidPolicy::new())).await;
+            let mut kept = Vec::new();
+            let mut k = 0usize;
+            for _ in 0..8 {
+                let array = compressible_array(k);
+                kept.push(array.clone());
+                cache.insert(EntryID::from(k), 0, array).await.unwrap();
+                k += 1;
+            }
+            // Fill with incompressible arrays until the first eviction.
+            while counting.trials() == 0 {
+                let array = int64_array(4096, k as i64);
+                kept.push(array.clone());
+                cache.insert(EntryID::from(k), 0, array).await.unwrap();
+                k += 1;
+            }
+            println!("filled: {} entries before the first eviction", k);
+            let (mut worst, mut worst_trials, mut worst_at) = (std::time::Duration::ZERO, 0, 0);
+            let mut total = std::time::Duration::ZERO;
+            let rounds: u32 = 2000;
+            for _ in 0..rounds {
+                let array = int64_array(4096, k as i64);
+                kept.push(array.clone());
+                let before = counting.trials();
+                let start = std::time::Instant::now();
+                cache.insert(EntryID::from(k), 0, array).await.unwrap();
+                let took = start.elapsed();
+                total += took;
+                if took > worst {
+                    (worst, worst_trials, worst_at) = (took, counting.trials() - before, k);
+                }
+                k += 1;
+            }
+            println!(
+                "worst insert: {worst:?} with {worst_trials} trial transcodes (key {worst_at}); \
+                 mean {:?} over {rounds}",
+                total / rounds
+            );
+        });
     }
 
     #[tokio::test]
@@ -2166,6 +3458,14 @@ mod tests {
 
         fn notify_insert(&self, entry_id: &EntryID, batch_type: CachedBatchType) {
             self.inner.notify_insert(entry_id, batch_type);
+        }
+
+        fn keep_as_is(&self, entry_id: &EntryID) -> bool {
+            self.inner.keep_as_is(entry_id)
+        }
+
+        fn find_compact_victim(&self, cnt: usize) -> Vec<EntryID> {
+            self.inner.find_compact_victim(cnt)
         }
 
         fn notify_remove(&self, entry_id: &EntryID) {
@@ -2788,7 +4088,7 @@ mod tests {
         cache.insert(entry, 0, array.clone()).await.unwrap();
         cache.flush_all_to_disk().await.unwrap();
 
-        cache.evict_victims(vec![entry]).await;
+        cache.evict_victims(vec![entry], true).await;
         assert_disk_matches_index(&cache, &store).await;
         assert_eq!(cache.budget.disk_usage_bytes(), arrow_copy(&array));
 
@@ -2823,7 +4123,7 @@ mod tests {
             .join()
             .unwrap();
         }));
-        block_on(cache.evict_victims(vec![entry]));
+        block_on(cache.evict_victims(vec![entry], true));
 
         assert!(hook.lock().unwrap().is_none(), "the hook never ran");
         assert!(is_memory(&cache, &entry), "the stale record was installed");
@@ -2991,8 +4291,8 @@ mod tests {
             std::thread::spawn(move || {
                 block_on(async {
                     // Arrow to Liquid in memory, then Liquid to disk.
-                    evicter.evict_victims(vec![entry]).await;
-                    evicter.evict_victims(vec![entry]).await;
+                    evicter.evict_victims(vec![entry], true).await;
+                    evicter.evict_victims(vec![entry], true).await;
                 })
             })
             .join()
@@ -3409,7 +4709,9 @@ mod tests {
             let key = EntryID::from(round);
             block_on(cache.insert_inner(key, 0, create_test_array(100))).unwrap();
             race(
-                || block_on(cache.evict_victims(vec![key])),
+                || {
+                    block_on(cache.evict_victims(vec![key], true));
+                },
                 // Inserted several times so that one of them straddles the
                 // eviction's install.
                 || {
@@ -3479,13 +4781,14 @@ mod tests {
     async fn a_transcoded_entry_keeps_its_snapshotted_arrow_charged() {
         let cache = memory_only_cache(1 << 20).await;
         let entry_id = EntryID::from(0usize);
+        // Transcodes smaller, so the eviction installs its Liquid form.
         cache
-            .insert(entry_id, 0, int64_array(4096, 0))
+            .insert(entry_id, 0, create_test_arrow_array(4096))
             .await
             .unwrap();
         let held = snapshot(&cache, entry_id).await;
 
-        cache.evict_victim_inner(entry_id).await;
+        cache.evict_victim_inner(entry_id, true).await;
 
         let slot = cache.index().get(&entry_id).unwrap();
         assert!(matches!(slot.entry, CacheEntry::MemoryLiquid(_)));
@@ -3500,29 +4803,41 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn an_array_the_inserter_keeps_is_not_charged_once_evicted() {
-        let budget = 1 << 20;
-        let cache = memory_only_cache(budget).await;
-        let first = EntryID::from(0usize);
-        let kept = int64_array(4096, 0);
-        cache.insert(first, 0, Arc::clone(&kept)).await.unwrap();
+    #[test]
+    fn an_array_the_inserter_keeps_is_not_charged_once_evicted() {
+        // One budget leaves room to install a victim's larger Liquid form;
+        // the other does not.
+        for below in [0usize, 300] {
+            within(
+                60,
+                &format!("evicting the first entry, {below} below"),
+                move || {
+                    block_on(async {
+                        let budget = (1 << 20) - below;
+                        let cache = memory_only_cache(budget).await;
+                        let first = EntryID::from(0usize);
+                        let kept = int64_array(4096, 0);
+                        cache.insert(first, 0, Arc::clone(&kept)).await.unwrap();
 
-        let mut k = 1usize;
-        while cache.contains(&first, 0) {
-            cache
-                .insert(EntryID::from(k), 0, int64_array(4096, k as i64))
-                .await
-                .unwrap();
-            k += 1;
+                        let mut k = 1usize;
+                        while cache.contains(&first, 0) {
+                            cache
+                                .insert(EntryID::from(k), 0, int64_array(4096, k as i64))
+                                .await
+                                .unwrap();
+                            k += 1;
+                        }
+
+                        assert_eq!(cache.budget.held_memory_bytes(), 0);
+                        assert_eq!(
+                            cache.budget.memory_usage_bytes(),
+                            index_memory_bytes(&cache)
+                        );
+                        drop(kept);
+                    })
+                },
+            );
         }
-
-        assert_eq!(cache.budget.held_memory_bytes(), 0);
-        assert_eq!(
-            cache.budget.memory_usage_bytes(),
-            index_memory_bytes(&cache)
-        );
-        drop(kept);
     }
 
     #[tokio::test]

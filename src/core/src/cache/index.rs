@@ -3,7 +3,7 @@ use std::{
     fmt::{Debug, Formatter},
     sync::{
         Arc,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -21,11 +21,33 @@ use crate::sync::RwLock;
 pub(crate) struct Slot {
     pub(crate) identity: u64,
     pub(crate) entry: CacheEntry,
+    /// Set by an eviction of a memory-only cache that found this entry has no
+    /// smaller memory form, and kept it as it is rather than install one.
+    /// The next eviction to pick this slot drops it without trying again.
+    ///
+    /// It lives on the slot, not beside the key: a write that replaces the
+    /// key installs a fresh slot, unflagged, whose entry no eviction has
+    /// tried yet.
+    pub(crate) kept_as_is: AtomicBool,
 }
 
 impl Slot {
     pub(crate) fn belongs_to(&self, identity: u64) -> bool {
         self.identity == identity
+    }
+
+    /// Mark the entry as kept as it is (see [`Self::kept_as_is`]).
+    ///
+    /// Relaxed suffices: an eviction marks the slot before it files the key
+    /// with the policy, and the next one to read the mark got the key from
+    /// the policy, through its lock.
+    pub(crate) fn mark_kept_as_is(&self) {
+        self.kept_as_is.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether an eviction kept this entry as it is.
+    pub(crate) fn is_kept_as_is(&self) -> bool {
+        self.kept_as_is.load(Ordering::Relaxed)
     }
 }
 
@@ -135,6 +157,7 @@ impl ArtIndex {
         let slot = Slot {
             identity,
             entry: batch,
+            kept_as_is: AtomicBool::new(false),
         };
         let existing = self
             .art

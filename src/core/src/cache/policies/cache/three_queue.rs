@@ -183,6 +183,37 @@ impl CachePolicy for LiquidPolicy {
         victims
     }
 
+    /// Files the victim at the back of the Liquid queue: it ages with the
+    /// entries already transcoded, behind them, and Arrow entries not yet
+    /// tried are offered before it.
+    ///
+    /// With no Liquid entry to file it behind, the victim is the oldest
+    /// compact entry there is, so it is evicted now. Filing it anyway would
+    /// have one insert into a cache whose entries all fail to compress try
+    /// every one of them before evicting anything.
+    fn keep_as_is(&self, entry_id: &EntryID) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.liquid.head().is_none() {
+            return false;
+        }
+        inner.upsert_into_queue(*entry_id, QueueKind::Liquid);
+        true
+    }
+
+    /// The Liquid queue only: transcoded entries and kept ones, in the order
+    /// they were filed. Never an Arrow entry, which no eviction has tried.
+    fn find_compact_victim(&self, cnt: usize) -> Vec<EntryID> {
+        let mut inner = self.inner.lock().unwrap();
+        let mut victims = Vec::with_capacity(cnt.min(64));
+        while victims.len() < cnt {
+            let Some(entry) = inner.pop_front(QueueKind::Liquid) else {
+                break;
+            };
+            victims.push(entry);
+        }
+        victims
+    }
+
     fn find_disk_victim(&self, cnt: usize) -> Vec<EntryID> {
         if cnt == 0 {
             return vec![];
@@ -308,6 +339,94 @@ mod tests {
 
         assert_eq!(policy.find_memory_victim(1), vec![second]);
         assert_eq!(policy.find_memory_victim(1), vec![first]);
+    }
+
+    #[test]
+    fn keep_as_is_declines_with_no_liquid_entry_to_file_behind() {
+        let policy = LiquidPolicy::new();
+        let arrow = entry(1);
+        let victim = entry(2);
+        policy.notify_insert(&arrow, CachedBatchType::MemoryArrow);
+        policy.notify_insert(&victim, CachedBatchType::MemoryArrow);
+        assert_eq!(policy.find_memory_victim(1), vec![arrow]);
+
+        assert!(!policy.keep_as_is(&arrow));
+        // Declined, so not filed: only the other entry is offered.
+        assert_eq!(policy.find_memory_victim(8), vec![victim]);
+    }
+
+    #[test]
+    fn keep_as_is_files_behind_the_liquid_entries() {
+        let policy = LiquidPolicy::new();
+        let liquid_a = entry(1);
+        let liquid_b = entry(2);
+        let kept = entry(3);
+        let arrow = entry(4);
+        policy.notify_insert(&liquid_a, CachedBatchType::MemoryLiquid);
+        policy.notify_insert(&kept, CachedBatchType::MemoryArrow);
+        policy.notify_insert(&liquid_b, CachedBatchType::MemoryLiquid);
+        policy.notify_insert(&arrow, CachedBatchType::MemoryArrow);
+        assert_eq!(policy.find_memory_victim(1), vec![kept]);
+
+        assert!(policy.keep_as_is(&kept));
+        // Arrow entries not yet tried come first, then the Liquid ones in
+        // order, then the kept one.
+        assert_eq!(
+            policy.find_memory_victim(8),
+            vec![arrow, liquid_a, liquid_b, kept]
+        );
+    }
+
+    #[test]
+    fn keep_as_is_files_a_key_once() {
+        let policy = LiquidPolicy::new();
+        let liquid = entry(1);
+        let kept = entry(2);
+        policy.notify_insert(&liquid, CachedBatchType::MemoryLiquid);
+        // Still filed as Arrow: keeping it moves it rather than add a second.
+        policy.notify_insert(&kept, CachedBatchType::MemoryArrow);
+
+        assert!(policy.keep_as_is(&kept));
+        assert!(policy.keep_as_is(&kept));
+        assert_eq!(policy.find_memory_victim(8), vec![liquid, kept]);
+        assert!(policy.find_memory_victim(8).is_empty());
+
+        // A later notice of the key moves it on from where it was kept.
+        policy.notify_insert(&liquid, CachedBatchType::MemoryLiquid);
+        assert!(policy.keep_as_is(&kept));
+        policy.notify_insert(&kept, CachedBatchType::MemoryArrow);
+        assert_eq!(policy.find_memory_victim(8), vec![kept, liquid]);
+        policy.notify_insert(&liquid, CachedBatchType::MemoryLiquid);
+        assert!(policy.keep_as_is(&kept));
+        policy.notify_remove(&kept);
+        assert_eq!(policy.find_memory_victim(8), vec![liquid]);
+    }
+
+    #[test]
+    fn find_compact_victim_offers_only_the_liquid_queue_in_order() {
+        let policy = LiquidPolicy::new();
+        let arrow = entry(1);
+        let liquid_a = entry(2);
+        let kept = entry(3);
+        let liquid_b = entry(4);
+        let disk = entry(5);
+        policy.notify_insert(&arrow, CachedBatchType::MemoryArrow);
+        policy.notify_insert(&liquid_a, CachedBatchType::MemoryLiquid);
+        policy.notify_insert(&kept, CachedBatchType::MemoryArrow);
+        policy.notify_insert(&disk, CachedBatchType::DiskLiquid);
+        assert_eq!(policy.find_memory_victim(1), vec![arrow]);
+        assert_eq!(policy.find_memory_victim(1), vec![kept]);
+        assert!(policy.keep_as_is(&kept));
+        policy.notify_insert(&liquid_b, CachedBatchType::MemoryLiquid);
+        policy.notify_insert(&arrow, CachedBatchType::MemoryArrow);
+
+        assert!(policy.find_compact_victim(0).is_empty());
+        assert_eq!(policy.find_compact_victim(1), vec![liquid_a]);
+        assert_eq!(policy.find_compact_victim(8), vec![kept, liquid_b]);
+        assert!(policy.find_compact_victim(8).is_empty());
+        // The Arrow and disk entries are still filed where they were.
+        assert_eq!(policy.find_memory_victim(8), vec![arrow]);
+        assert_eq!(policy.find_disk_victim(8), vec![disk]);
     }
 
     #[test]
