@@ -13,7 +13,7 @@ use datafusion::{
     },
     error::Result,
     physical_expr::projection::ProjectionExprs,
-    physical_expr::utils::conjunction,
+    physical_expr::utils::{conjunction, split_conjunction},
     physical_expr::{EquivalenceProperties, LexOrdering, PhysicalSortExpr, expressions::Column},
     physical_expr_adapter::DefaultPhysicalExprAdapterFactory,
     physical_plan::{
@@ -280,6 +280,27 @@ impl FileSource for LiquidParquetSource {
 
     fn filter(&self) -> Option<Arc<dyn PhysicalExpr>> {
         self.predicate.clone()
+    }
+
+    /// The conjuncts of the predicate that every output row satisfies.
+    ///
+    /// The reader turns each conjunct that can be pushed down into a row filter
+    /// and evaluates it on every row, whatever `pushdown_filters` says, so
+    /// those conjuncts hold for every row it returns ([`Self::try_pushdown_filters`]
+    /// accepts the same ones). The rest are used only to prune. `FileScanConfig`
+    /// derives constants and equal columns from this, as it does for
+    /// `ParquetSource`, so a plan keeps the same equivalences after its parquet
+    /// scan is swapped for this one.
+    fn exact_filter(&self) -> Option<Arc<dyn PhysicalExpr>> {
+        let predicate = self.predicate.as_ref()?;
+        let exact = split_conjunction(predicate)
+            .into_iter()
+            .filter(|expr| {
+                can_expr_be_pushed_down_with_schemas(expr, self.table_schema.file_schema())
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        (!exact.is_empty()).then(|| conjunction(exact))
     }
 
     fn table_schema(&self) -> &TableSchema {
