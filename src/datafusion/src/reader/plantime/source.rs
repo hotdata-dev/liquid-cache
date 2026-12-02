@@ -13,7 +13,7 @@ use datafusion::{
     },
     error::Result,
     physical_expr::projection::ProjectionExprs,
-    physical_expr::utils::conjunction,
+    physical_expr::utils::{conjunction, split_conjunction},
     physical_expr::{EquivalenceProperties, LexOrdering, PhysicalSortExpr, expressions::Column},
     physical_expr_adapter::DefaultPhysicalExprAdapterFactory,
     physical_plan::{
@@ -260,6 +260,10 @@ impl FileSource for LiquidParquetSource {
             parquet_file_reader_factory,
             object_store_url: base_config.object_store_url.clone(),
             reorder_filters: self.reorder_filters(),
+            row_group_range_assignment: self
+                .table_parquet_options
+                .global
+                .row_group_range_assignment,
             enable_bloom_filter: self.bloom_filter_on_read(),
             expr_adapter_factory,
             span: execution_span.map(Arc::new),
@@ -276,6 +280,32 @@ impl FileSource for LiquidParquetSource {
 
     fn filter(&self) -> Option<Arc<dyn PhysicalExpr>> {
         self.predicate.clone()
+    }
+
+    /// The conjuncts of the predicate that every output row satisfies.
+    ///
+    /// The reader turns each conjunct that can be pushed down into a row filter
+    /// and evaluates it on every row, whatever `pushdown_filters` says, so
+    /// those conjuncts hold for every row it returns. A conjunct on a partition
+    /// column counts: the reader replaces the column with the file's partition
+    /// value before it builds the row filter. The rest are used only to prune.
+    /// `FileScanConfig`
+    /// derives constants and equal columns from this, as it does for
+    /// `ParquetSource`, so a plan keeps the same equivalences after its parquet
+    /// scan is swapped for this one.
+    fn exact_filter(&self) -> Option<Arc<dyn PhysicalExpr>> {
+        let predicate = self.predicate.as_ref()?;
+        let exact = split_conjunction(predicate)
+            .into_iter()
+            .filter(|expr| {
+                can_expr_be_pushed_down_with_schemas(
+                    expr,
+                    self.table_schema.schema_without_virtual_columns(),
+                )
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        (!exact.is_empty()).then(|| conjunction(exact))
     }
 
     fn table_schema(&self) -> &TableSchema {

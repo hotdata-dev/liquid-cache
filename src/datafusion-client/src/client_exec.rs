@@ -18,6 +18,7 @@ use datafusion::logical_expr::ColumnarValue;
 use datafusion::physical_expr::expressions::Literal;
 use datafusion::physical_expr::scalar_subquery::ScalarSubqueryExpr;
 use datafusion::physical_expr_adapter::{BatchAdapter, BatchAdapterFactory};
+use datafusion::physical_plan::LimitBehavior;
 use datafusion::physical_plan::execution_plan::CardinalityEffect;
 use datafusion::physical_plan::filter_pushdown::{
     ChildPushdownResult, FilterDescription, FilterPushdownPhase, FilterPushdownPropagation,
@@ -225,8 +226,18 @@ impl ExecutionPlan for LiquidCacheClientExec {
             create_stream_span,
         )))
     }
-    fn supports_limit_pushdown(&self) -> bool {
-        self.remote_plan.supports_limit_pushdown()
+    fn limit_behavior(&self) -> LimitBehavior {
+        // This node outputs exactly its remote plan's rows, so a limit can
+        // move below it whenever the remote plan accepts one. The remote
+        // plan's own `limit_behavior` is not forwarded: it describes the
+        // remote plan's input, not this node's.
+        #[expect(deprecated)]
+        let remote_accepts_limit = self.remote_plan.supports_limit_pushdown();
+        if remote_accepts_limit {
+            LimitBehavior::MoveToInput
+        } else {
+            LimitBehavior::Stops
+        }
     }
 
     fn with_fetch(&self, limit: Option<usize>) -> Option<Arc<dyn ExecutionPlan>> {

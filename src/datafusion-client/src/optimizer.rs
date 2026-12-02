@@ -175,6 +175,9 @@ mod tests {
         datasource::memory::MemorySourceConfig,
         error::Result,
         execution::SessionStateBuilder,
+        functions_aggregate::count::count_udaf,
+        physical_expr::aggregate::{AggregateExprBuilder, AggregateFunctionExpr},
+        physical_expr::expressions::col,
         physical_plan::{
             ExecutionPlan,
             aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy},
@@ -265,6 +268,16 @@ mod tests {
         ]))
     }
 
+    // `count(c1)`: an aggregate without grouping must compute something.
+    fn count_c1(schema: &SchemaRef) -> Result<Vec<Arc<AggregateFunctionExpr>>> {
+        Ok(vec![Arc::new(
+            AggregateExprBuilder::new(count_udaf(), vec![col("c1", schema)?])
+                .schema(Arc::clone(schema))
+                .alias("count(c1)")
+                .build()?,
+        )])
+    }
+
     // Mock DataSourceExec that we can use in our tests
     fn create_datasource_exec(schema: SchemaRef) -> Arc<dyn ExecutionPlan> {
         Arc::new(DataSourceExec::new(Arc::new(
@@ -318,8 +331,8 @@ mod tests {
         let aggregate = Arc::new(AggregateExec::try_new(
             AggregateMode::Partial,
             group_by,
-            vec![],
-            vec![],
+            count_c1(&schema)?,
+            vec![None],
             datasource,
             schema.clone(),
         )?);
@@ -347,8 +360,8 @@ mod tests {
         let aggregate = Arc::new(AggregateExec::try_new(
             AggregateMode::Partial,
             group_by,
-            vec![],
-            vec![],
+            count_c1(&schema)?,
+            vec![None],
             repartition,
             schema.clone(),
         )?);
@@ -374,8 +387,8 @@ mod tests {
         let aggregate = Arc::new(AggregateExec::try_new(
             AggregateMode::Final,
             group_by,
-            vec![],
-            vec![],
+            count_c1(&schema)?,
+            vec![None],
             datasource,
             schema.clone(),
         )?);

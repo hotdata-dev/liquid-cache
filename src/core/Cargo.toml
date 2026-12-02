@@ -40,8 +40,9 @@ vortex-session = { workspace = true }
 vortex-error = { workspace = true }
 vortex-fastlanes = { workspace = true }
 vortex-fsst = { workspace = true }
+vortex-functions = { workspace = true }
+vortex-edition = { workspace = true }
 vortex-alp = { workspace = true }
-vortex-runend = { workspace = true }
 vortex-sparse = { workspace = true }
 vortex-zigzag = { workspace = true }
 vortex-datetime-parts = { workspace = true }
