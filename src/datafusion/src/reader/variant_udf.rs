@@ -155,9 +155,11 @@ impl ScalarUDFImpl for VariantGetUdf {
             return type_hint_from_scalar(self.name(), scalar);
         }
 
+        // Canonical unshredded Variant storage, which `invoke_with_args`
+        // requests explicitly.
         let data_type = DataType::Struct(Fields::from(vec![
             Field::new("metadata", DataType::BinaryView, false),
-            Field::new("value", DataType::BinaryView, true),
+            Field::new("value", DataType::BinaryView, false),
         ]));
 
         Ok(Arc::new(
@@ -182,9 +184,13 @@ impl ScalarUDFImpl for VariantGetUdf {
 
         try_field_as_variant_array(variant_field.as_ref())?;
 
+        // Without a type hint, request the planned Variant storage, so the
+        // output matches the planned type instead of keeping the input's
+        // shredded layout.
         let type_field = type_arg
             .map(|arg| type_hint_from_value(self.name(), arg))
-            .transpose()?;
+            .transpose()?
+            .or_else(|| Some(Arc::clone(&args.return_field)));
 
         let out = match (variant_arg, variant_path) {
             (ColumnarValue::Array(variant_array), ColumnarValue::Scalar(variant_path)) => {
@@ -432,8 +438,8 @@ impl ScalarUDFImpl for VariantToJsonUdf {
 
 #[cfg(test)]
 mod tests {
-    use arrow::array::{Array, BinaryViewArray};
-    use arrow_schema::{Field, Fields};
+    use arrow::array::{Array, BinaryViewArray, StructArray};
+    use arrow_schema::Field;
     use datafusion::logical_expr::{ReturnFieldArgs, ScalarFunctionArgs};
     use parquet::variant::Variant;
     use parquet::variant::{VariantArrayBuilder, VariantType};
@@ -453,17 +459,16 @@ mod tests {
         let mut builder = VariantArrayBuilder::new(1);
         builder.append_json(json_str.as_str()).unwrap();
 
-        let input = builder.build().into();
+        let input: StructArray = builder.build().into();
+        let input_type = input.data_type().clone();
 
         let variant_input = ScalarValue::Struct(Arc::new(input));
         let path = "name";
 
         let udf = VariantGetUdf::default();
 
-        let arg_field = Arc::new(
-            Field::new("input", DataType::Struct(Fields::empty()), true)
-                .with_extension_type(VariantType),
-        );
+        let arg_field =
+            Arc::new(Field::new("input", input_type, true).with_extension_type(VariantType));
         let arg_field2 = Arc::new(Field::new("path", DataType::Utf8, true));
 
         let return_field = udf
@@ -523,17 +528,16 @@ mod tests {
         let mut builder = VariantArrayBuilder::new(1);
         builder.append_json(json_str.as_str()).unwrap();
 
-        let input = builder.build().into();
+        let input: StructArray = builder.build().into();
+        let input_type = input.data_type().clone();
 
         let variant_input = ScalarValue::Struct(Arc::new(input));
         let path = "name";
 
         let udf = VariantGetUdf::default();
 
-        let arg_field = Arc::new(
-            Field::new("input", DataType::Struct(Fields::empty()), true)
-                .with_extension_type(VariantType),
-        );
+        let arg_field =
+            Arc::new(Field::new("input", input_type, true).with_extension_type(VariantType));
         let arg_field2 = Arc::new(Field::new("path", DataType::Utf8, true));
         let arg_field3 = Arc::new(Field::new("type_hint", DataType::Utf8, true));
 

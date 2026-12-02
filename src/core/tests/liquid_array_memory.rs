@@ -355,7 +355,7 @@ fn charge_matches_the_heap_an_entry_holds() {
 /// Small string batches, where an FSST node's fixed overhead is a large part
 /// of the entry. The charge must still cover the heap held. It may overshoot:
 /// a full symbol table (255 symbols, as high-entropy strings produce) holds
-/// about 2.6 KB outside the block rather than the 4.8 KB charged for one, and
+/// about 2.6 KB outside the block rather than the 5.2 KB charged for one, and
 /// over-charging only costs cache space, where under-charging overruns memory.
 #[test]
 fn charge_matches_the_heap_of_small_string_batches() {

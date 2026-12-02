@@ -1,25 +1,34 @@
 use std::mem::size_of;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
-use arrow::array::{Array, ArrayRef, BooleanArray};
+use arrow::array::{Array, ArrayRef, AsArray, BooleanArray, DictionaryArray, UInt16Array};
 use arrow::buffer::{BooleanBuffer, NullBuffer};
+use arrow::datatypes::UInt16Type;
 use arrow_schema::{DataType, Field};
 use bytes::Bytes;
 use datafusion_common::ScalarValue;
 use datafusion_expr_common::operator::Operator as DataFusionOperator;
 use datafusion_physical_expr::expressions::{BinaryExpr, Column, LikeExpr, Literal};
-use vortex_array::arrays::ConstantArray;
+use vortex_array::aggregate_fn::session::AggregateFnSession;
+use vortex_array::arrays::{Constant, ConstantArray};
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
-use vortex_array::scalar_fn::fns::like::{Like, LikeOptions};
-use vortex_array::scalar_fn::fns::operators::Operator;
+use vortex_array::dtype::session::DTypeSession;
+use vortex_array::memory::MemorySession;
+use vortex_array::optimizer::kernels::KernelSession;
+use vortex_array::scalar_fn::builtin::operators::CompareOperator;
+use vortex_array::scalar_fn::session::ScalarFnSession;
 use vortex_array::serde::{SerializeOptions, SerializedArray};
+use vortex_array::session::ArraySession;
 use vortex_array::{ArrayContext, ArrayId, IntoArray, VortexSessionExecute};
-use vortex_arrow::ArrowSessionExt;
-use vortex_btrblocks::BtrBlocksCompressor;
+use vortex_arrow::{ArrowSessionExt, ExecuteArrowExt};
+use vortex_btrblocks::{BtrBlocksCompressor, CompressionSession};
 use vortex_buffer::{Alignment, BitBuffer, ByteBuffer, ByteBufferMut};
+use vortex_edition::declarations::core::CORE_2026_08_3;
+use vortex_edition::{EDITION_DECLARATIONS, EDITION_FAMILIES, EditionSessionExt};
 use vortex_error::VortexResult;
 use vortex_fsst::FSST;
+use vortex_functions::like::{Like, LikeOptions};
 use vortex_ipc::messages::{BufMessageReader, DecoderMessage, EncoderMessage, MessageEncoder};
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
@@ -38,21 +47,50 @@ const ALIGNMENT_OFFSET: usize = 6;
 const MIN_ALIGNMENT: Alignment = Alignment::new(64);
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(session);
-static COMPRESSOR: LazyLock<BtrBlocksCompressor> = LazyLock::new(BtrBlocksCompressor::default);
+static COMPRESSOR: LazyLock<BtrBlocksCompressor> =
+    LazyLock::new(|| BtrBlocksCompressor::from_session(&SESSION));
 
+/// The Vortex edition whose encodings the compressor may produce.
+const EDITION: vortex_edition::EditionId = CORE_2026_08_3;
+
+/// A session with the encodings the compressor may produce registered.
+///
+/// The compressor keeps only schemes whose encodings are both registered here
+/// and permitted by the enabled edition, so an encoding left unregistered is
+/// never written and every array decodes.
 fn session() -> VortexSession {
-    let session = vortex_array::array_session();
-    vortex_arrow::initialize(&session);
+    let session = VortexSession::empty()
+        .with::<DTypeSession>()
+        .with::<ArraySession>()
+        .with::<KernelSession>()
+        .with::<ScalarFnSession>()
+        .with::<AggregateFnSession>()
+        .with::<MemorySession>()
+        .with::<CompressionSession>();
+    vortex_functions::initialize(&session);
     vortex_fastlanes::initialize(&session);
     vortex_fsst::initialize(&session);
     vortex_alp::initialize(&session);
-    vortex_runend::initialize(&session);
     vortex_sparse::initialize(&session);
     vortex_zigzag::initialize(&session);
     vortex_datetime_parts::initialize(&session);
     vortex_decimal_byte_parts::initialize(&session);
     vortex_bytebool::initialize(&session);
     vortex_sequence::initialize(&session);
+    for family in EDITION_FAMILIES {
+        session
+            .editions()
+            .declare_family(family)
+            .expect("Vortex edition families are valid");
+    }
+    for declaration in EDITION_DECLARATIONS {
+        session
+            .register_edition(declaration)
+            .expect("Vortex edition declarations are valid");
+    }
+    session
+        .enable_edition(EDITION)
+        .expect("Vortex edition is registered");
     session
 }
 
@@ -107,12 +145,11 @@ impl LiquidArray {
     /// spare capacity.
     ///
     /// The cache charges an entry by `nbytes()`, the sum of its buffers'
-    /// lengths, but the compressor's output can keep more alive: a constant
-    /// string is a zero-copy slice of its whole source buffer (vortex #10599),
-    /// and an FSST codes buffer keeps its growth slack (vortex #11420). Both
-    /// are freed only with the entry. Round-tripping through the
-    /// serialization the disk tier uses drops those allocations, and leaves
-    /// an array whose heap [`heap_size`] can account for.
+    /// lengths, but the compressor's output can keep more alive, such as a
+    /// slice of a larger source buffer or a buffer's spare capacity, freed
+    /// only with the entry. Round-tripping through the serialization the disk
+    /// tier uses drops those allocations, and leaves an array whose heap
+    /// [`heap_size`] can account for.
     fn compacted(self) -> Self {
         let (alignment, pieces) = self.encode();
         let len = pieces.iter().map(ByteBuffer::len).sum();
@@ -244,10 +281,10 @@ impl LiquidArray {
     fn export(&self, array: vortex_array::ArrayRef) -> ArrayRef {
         let field = Field::new("", self.arrow_type.clone(), array.dtype().is_nullable());
         let mut ctx = SESSION.create_execution_ctx();
-        SESSION
-            .arrow()
-            .execute_arrow(array, Some(&field), &mut ctx)
-            .expect("Vortex array must export to its import Arrow type")
+        let exported = array
+            .execute_arrow(Some(&field), &mut ctx)
+            .expect("Vortex array must export to its import Arrow type");
+        null_keys_for_null_values(exported)
     }
 
     fn filtered_vortex(&self, filter: &BooleanBuffer) -> vortex_array::ArrayRef {
@@ -274,12 +311,12 @@ impl LiquidArray {
                 | DataFusionOperator::GtEq => {
                     let op = vortex_operator(binary.op())?;
                     let constant = self.constant(literal.value(), array.len())?;
-                    let array = if matches!(op, Operator::Eq | Operator::NotEq) {
+                    let array = if matches!(op, CompareOperator::Eq | CompareOperator::NotEq) {
                         with_private_fsst_symbol_tables(array).ok()?
                     } else {
                         array.clone()
                     };
-                    array.binary(constant, op).ok()
+                    array.compare(constant, op).ok()
                 }
                 DataFusionOperator::LikeMatch | DataFusionOperator::NotLikeMatch => self.try_like(
                     array,
@@ -344,10 +381,7 @@ impl LiquidArray {
         let result = self.try_vortex_predicate(array, predicate)?;
         let field = Field::new("", DataType::Boolean, result.dtype().is_nullable());
         let mut ctx = SESSION.create_execution_ctx();
-        let result = SESSION
-            .arrow()
-            .execute_arrow(result, Some(&field), &mut ctx)
-            .ok()?;
+        let result = result.execute_arrow(Some(&field), &mut ctx).ok()?;
         let result = result.as_any().downcast_ref::<BooleanArray>()?;
         let source_validity = array
             .validity()
@@ -445,6 +479,25 @@ impl LiquidArray {
     }
 }
 
+/// `array` with every row whose dictionary value is null given a null key.
+///
+/// The compressor can encode a nullable dictionary as a Vortex dictionary
+/// whose codes are all valid and whose values hold the null, and the export
+/// keeps that shape. Arrow's `nulls()` and `null_count()` of a dictionary read
+/// only its keys, so such a row would read as valid to every consumer that
+/// does not ask for logical nulls.
+fn null_keys_for_null_values(array: ArrayRef) -> ArrayRef {
+    let Some(dictionary) = array.as_dictionary_opt::<UInt16Type>() else {
+        return array;
+    };
+    if dictionary.values().null_count() == 0 {
+        return array;
+    }
+    let keys = UInt16Array::new(dictionary.keys().values().clone(), array.logical_nulls());
+    // SAFETY: the keys are the dictionary's own, which index its values.
+    Arc::new(unsafe { DictionaryArray::new_unchecked(keys, Arc::clone(dictionary.values())) })
+}
+
 fn header_bytes(alignment: Alignment) -> [u8; HEADER_SIZE] {
     let mut bytes = [0; HEADER_SIZE];
     bytes[0..4].copy_from_slice(&MAGIC.to_le_bytes());
@@ -457,17 +510,24 @@ fn header_bytes(alignment: Alignment) -> [u8; HEADER_SIZE] {
 /// shared array allocation, its statistics set, slots and dtype. Measured
 /// with a counting allocator (`tests/liquid_array_memory.rs`).
 ///
-/// Both constants depend on Vortex's internals and can drift when it is
+/// These constants depend on Vortex's internals and can drift when it is
 /// upgraded; `charge_matches_the_heap_an_entry_holds` then fails. To
 /// re-derive them, run `cargo test -p liquid-cache --test liquid_array_memory
 /// -- --nocapture`, which prints each fixture's charge and real heap, and
 /// adjust until the ratios sit around 1.0: `NODE_HEAP` from the fixtures with
-/// the most nodes per byte, then `FSST_SYMBOL_TABLE_HEAP` from the FSST ones.
+/// the most nodes per byte, `CONSTANT_NODE_HEAP` from the constant and
+/// all-null ones, then `FSST_SYMBOL_TABLE_HEAP` from the FSST ones. Setting
+/// `NODE_HEAP` to 0 and diffing the charges against a run at its real value
+/// gives each fixture's node count, and so its heap per node.
 const NODE_HEAP: usize = 640;
+/// Heap a constant node holds instead of [`NODE_HEAP`]: about 250 to 310
+/// bytes, against 500 to 1000 for other nodes. A constant is often an entry's
+/// only node, so charging it [`NODE_HEAP`] would double its charge.
+const CONSTANT_NODE_HEAP: usize = 300;
 /// Heap an FSST node holds besides that: the decoder re-pads its symbol
 /// table to the full 256 entries of 8-byte symbols and 1-byte lengths, each
 /// in an allocation of its own, outside the block.
-const FSST_SYMBOL_TABLE_HEAP: usize = 4800;
+const FSST_SYMBOL_TABLE_HEAP: usize = 5200;
 
 /// The heap a decoded array holds: the block, if any buffer still points
 /// into it, every buffer that does not, and per-node overhead.
@@ -482,7 +542,11 @@ fn heap_size(array: &vortex_array::ArrayRef, block: &ByteBuffer) -> usize {
     let mut block_held = false;
     let mut size = 0;
     for node in array.depth_first_traversal() {
-        size += NODE_HEAP;
+        size += if node.is::<Constant>() {
+            CONSTANT_NODE_HEAP
+        } else {
+            NODE_HEAP
+        };
         let fsst = node.is::<FSST>();
         if fsst {
             size += FSST_SYMBOL_TABLE_HEAP;
@@ -597,14 +661,14 @@ fn is_supported(data_type: &DataType) -> bool {
     )
 }
 
-fn vortex_operator(op: &DataFusionOperator) -> Option<Operator> {
+fn vortex_operator(op: &DataFusionOperator) -> Option<CompareOperator> {
     match op {
-        DataFusionOperator::Eq => Some(Operator::Eq),
-        DataFusionOperator::NotEq => Some(Operator::NotEq),
-        DataFusionOperator::Lt => Some(Operator::Lt),
-        DataFusionOperator::LtEq => Some(Operator::Lte),
-        DataFusionOperator::Gt => Some(Operator::Gt),
-        DataFusionOperator::GtEq => Some(Operator::Gte),
+        DataFusionOperator::Eq => Some(CompareOperator::Eq),
+        DataFusionOperator::NotEq => Some(CompareOperator::NotEq),
+        DataFusionOperator::Lt => Some(CompareOperator::Lt),
+        DataFusionOperator::LtEq => Some(CompareOperator::Lte),
+        DataFusionOperator::Gt => Some(CompareOperator::Gt),
+        DataFusionOperator::GtEq => Some(CompareOperator::Gte),
         _ => None,
     }
 }
@@ -1072,9 +1136,8 @@ mod tests {
         }
     }
 
-    /// An FSST codes buffer grows by doubling while it is built and keeps
-    /// that spare capacity, which `nbytes()` does not see. The compacted
-    /// entry must not share that allocation.
+    /// The compressor's FSST codes allocation, which `nbytes()` does not see
+    /// past its length, must not be shared by the compacted entry.
     #[test]
     fn fsst_codes_growth_allocation_is_released() {
         let mut x: u64 = 1;
@@ -1106,15 +1169,9 @@ mod tests {
         drop(fsst);
 
         let liquid = compressed.compacted();
-        let codes = codes
+        codes
             .try_into_mut()
             .expect("the entry still holds the compressor's codes allocation");
-        assert!(
-            codes.capacity() > codes.len() * 3 / 2,
-            "the fixture should leave growth slack: len {} capacity {}",
-            codes.len(),
-            codes.capacity()
-        );
         assert_eq!(liquid.to_arrow_array().as_ref(), array.as_ref());
     }
 

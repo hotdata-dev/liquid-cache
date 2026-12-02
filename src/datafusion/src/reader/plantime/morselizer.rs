@@ -1,6 +1,7 @@
 use std::{collections::VecDeque, fmt, future::Future, sync::Arc};
 
 use arrow_schema::SchemaRef;
+use datafusion::common::parquet_config::RowGroupRangeAssignment;
 use datafusion::{
     common::{exec_err, internal_err},
     datasource::{
@@ -9,7 +10,7 @@ use datafusion::{
             ParquetFileMetrics, ParquetFileReaderFactory,
             parquet::{
                 BloomFilterStatistics, PagePruningAccessPlanFilter, ParquetAccessPlan,
-                RowGroupAccessPlanFilter,
+                RowGroupAccess, RowGroupAccessPlanFilter,
             },
         },
         table_schema::TableSchema,
@@ -67,6 +68,7 @@ pub(crate) struct LiquidMorselizer {
     pub(crate) parquet_file_reader_factory: Arc<dyn ParquetFileReaderFactory>,
     pub(crate) object_store_url: ObjectStoreUrl,
     pub(crate) reorder_filters: bool,
+    pub(crate) row_group_range_assignment: RowGroupRangeAssignment,
     pub(crate) enable_bloom_filter: bool,
     pub(crate) liquid_cache: LiquidCacheParquetRef,
     pub(crate) expr_adapter_factory: Arc<dyn PhysicalExprAdapterFactory>,
@@ -188,6 +190,7 @@ impl Morselizer for LiquidMorselizer {
                 projection,
                 predicate,
                 reorder_filters: self.reorder_filters,
+                row_group_range_assignment: self.row_group_range_assignment,
                 enable_bloom_filter: self.enable_bloom_filter,
                 liquid_cache: self.liquid_cache.clone(),
                 expr_adapter_factory: Arc::clone(&self.expr_adapter_factory),
@@ -238,6 +241,7 @@ struct PreparedLiquidOpen {
     projection: ProjectionExprs,
     predicate: Option<Arc<dyn PhysicalExpr>>,
     reorder_filters: bool,
+    row_group_range_assignment: RowGroupRangeAssignment,
     enable_bloom_filter: bool,
     liquid_cache: LiquidCacheParquetRef,
     expr_adapter_factory: Arc<dyn PhysicalExprAdapterFactory>,
@@ -443,7 +447,11 @@ fn prepare_and_prune_by_stats(mut loaded: MetadataLoadedLiquidOpen) -> Result<Li
     )?;
     let mut row_groups = RowGroupAccessPlanFilter::new(access_plan);
     if let Some(range) = &loaded.prepared.file_range {
-        row_groups.prune_by_range(row_group_metadata, range);
+        row_groups.prune_by_range(
+            row_group_metadata,
+            range,
+            loaded.prepared.row_group_range_assignment,
+        );
     }
     if let Some(predicate) = pruning_predicate.as_deref() {
         row_groups.prune_by_statistics(
@@ -623,18 +631,27 @@ fn plan_row_group_morsels(planned: PlannedRowGroups) -> Result<Option<MorselPlan
         metrics: context.prepared.metrics.clone(),
     });
 
-    let row_group_indexes = access_plan.row_group_indexes();
     let row_group_metadata = metadata.row_groups();
-    let mut selection = access_plan.into_overall_row_selection(row_group_metadata)?;
-    let mut queue = VecDeque::with_capacity(row_group_indexes.len());
-    for row_group_idx in row_group_indexes {
+    let mut queue = VecDeque::with_capacity(access_plan.len());
+    for (row_group_idx, access) in access_plan.into_inner().into_iter().enumerate() {
         let row_count = row_group_metadata[row_group_idx].num_rows() as usize;
-        let row_group_selection = selection
-            .as_mut()
-            .map(|selection| selection.split_off(row_count));
-        let row_group_selection = row_group_selection.unwrap_or_else(|| {
-            vec![parquet::arrow::arrow_reader::RowSelector::select(row_count)].into()
-        });
+        let row_group_selection = match access {
+            RowGroupAccess::Skip => continue,
+            RowGroupAccess::Scan => {
+                vec![parquet::arrow::arrow_reader::RowSelector::select(row_count)].into()
+            }
+            RowGroupAccess::Selection(selection) => {
+                let selected = selection.iter().map(|s| s.row_count).sum::<usize>();
+                if selected != row_count {
+                    return internal_err!(
+                        "Invalid ParquetAccessPlan Selection. Row group {row_group_idx} has \
+                         {row_count} rows but selection only specifies {selected} rows. \
+                         Selection: {selection:?}"
+                    );
+                }
+                selection
+            }
+        };
         if row_group_selection.row_count() > 0 {
             queue.push_back((row_group_idx, row_group_selection));
         }
@@ -1237,6 +1254,7 @@ mod tests {
             )),
             object_store_url: object_store_url.clone(),
             reorder_filters: false,
+            row_group_range_assignment: RowGroupRangeAssignment::default(),
             enable_bloom_filter: true,
             liquid_cache: cache.clone(),
             expr_adapter_factory: Arc::new(DefaultPhysicalExprAdapterFactory),
@@ -1383,6 +1401,7 @@ mod tests {
             ))),
             object_store_url: ObjectStoreUrl::parse("data-cache-a:///").unwrap(),
             reorder_filters: false,
+            row_group_range_assignment: RowGroupRangeAssignment::default(),
             enable_bloom_filter: true,
             liquid_cache: Arc::clone(&cache),
             expr_adapter_factory: Arc::new(DefaultPhysicalExprAdapterFactory),
@@ -1402,6 +1421,7 @@ mod tests {
             ))),
             object_store_url: ObjectStoreUrl::parse("data-cache-b:///").unwrap(),
             reorder_filters: false,
+            row_group_range_assignment: RowGroupRangeAssignment::default(),
             enable_bloom_filter: true,
             liquid_cache: cache,
             expr_adapter_factory: Arc::new(DefaultPhysicalExprAdapterFactory),

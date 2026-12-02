@@ -269,6 +269,7 @@ impl ObjectStore for MockStore {
         Ok(PutResult {
             e_tag: Some(etag.to_string()),
             version: None,
+            extensions: Default::default(),
         })
     }
 
@@ -293,6 +294,7 @@ impl ObjectStore for MockStore {
                 attributes: entry.attributes,
                 meta,
                 range: 0..0,
+                extensions: Default::default(),
             });
         }
 
@@ -322,6 +324,7 @@ impl ObjectStore for MockStore {
             attributes: entry.attributes,
             meta,
             range,
+            extensions: Default::default(),
         })
     }
 
@@ -397,6 +400,7 @@ impl ObjectStore for MockStore {
         Ok(ListResult {
             objects,
             common_prefixes: common_prefixes.into_iter().collect(),
+            extensions: Default::default(),
         })
     }
 

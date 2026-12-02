@@ -92,39 +92,49 @@ expression: displayable.tree_render().to_string()
 ┌─────────────┴─────────────┐
 │        HashJoinExec       │
 │    --------------------   │
-│    join_type: LeftAnti    │
+│    join_type: RightAnti   │
 │                           │
-│         null_aware        ├───────────────────────────────────────────┐
-│                           │                                           │
-│            on:            │                                           │
-│  (ps_suppkey = s_suppkey) │                                           │
-└─────────────┬─────────────┘                                           │
-┌─────────────┴─────────────┐                             ┌─────────────┴─────────────┐
-│        HashJoinExec       │                             │   LiquidCacheClientExec   │
-│    --------------------   │                             │    --------------------   │
-│            on:            ├──────────────┐              │          server:          │
-│  (p_partkey = ps_partkey) │              │              │  http://localhost:50051,  │
-│                           │              │              │      object_stores=[]     │
-└─────────────┬─────────────┘              │              └─────────────┬─────────────┘
-┌─────────────┴─────────────┐┌─────────────┴─────────────┐┌─────────────┴─────────────┐
-│   LiquidCacheClientExec   ││   LiquidCacheClientExec   ││      RepartitionExec      │
-│    --------------------   ││    --------------------   ││    --------------------   │
-│          server:          ││          server:          ││ partition_count(in->out): │
-│  http://localhost:50051,  ││  http://localhost:50051,  ││           1 -> 8          │
-│      object_stores=[]     ││      object_stores=[]     ││                           │
-│                           ││                           ││    partitioning_scheme:   │
-│                           ││                           ││     RoundRobinBatch(8)    │
-└─────────────┬─────────────┘└─────────────┬─────────────┘└─────────────┬─────────────┘
-┌─────────────┴─────────────┐┌─────────────┴─────────────┐┌─────────────┴─────────────┐
-│       DataSourceExec      ││       DataSourceExec      ││       DataSourceExec      │
-│    --------------------   ││    --------------------   ││    --------------------   │
-│          files: 1         ││          files: 1         ││          files: 1         │
-│      format: parquet      ││      format: parquet      ││      format: parquet      │
-│                           ││                           ││                           │
-│         predicate:        ││                           ││         predicate:        │
-│  p_brand != Brand#45 AND  ││                           ││  s_comment LIKE %Customer │
-│    p_size IN (49, 14, 23  ││                           ││        %Complaints%       │
-│  , 45, 19, 3, 36, 9) AND  ││                           ││                           │
-│   p_type NOT LIKE MEDIUM  ││                           ││                           │
-│          POLISHED%        ││                           ││                           │
-└───────────────────────────┘└───────────────────────────┘└───────────────────────────┘
+│         null_aware        ├──────────────┐
+│                           │              │
+│            on:            │              │
+│  (s_suppkey = ps_suppkey) │              │
+└─────────────┬─────────────┘              │
+┌─────────────┴─────────────┐┌─────────────┴─────────────┐
+│   LiquidCacheClientExec   ││      RepartitionExec      │
+│    --------------------   ││    --------------------   │
+│          server:          ││ partition_count(in->out): │
+│  http://localhost:50051,  ││           1 -> 8          │
+│      object_stores=[]     ││                           │
+│                           ││    partitioning_scheme:   │
+│                           ││     RoundRobinBatch(8)    │
+└─────────────┬─────────────┘└─────────────┬─────────────┘
+┌─────────────┴─────────────┐┌─────────────┴─────────────┐
+│       DataSourceExec      ││        HashJoinExec       │
+│    --------------------   ││    --------------------   │
+│          files: 1         ││            on:            │
+│      format: parquet      ││  (p_partkey = ps_partkey) │
+│                           ││                           ├──────────────┐
+│         predicate:        ││                           │              │
+│  s_comment LIKE %Customer ││                           │              │
+│        %Complaints%       ││                           │              │
+└───────────────────────────┘└─────────────┬─────────────┘              │
+                             ┌─────────────┴─────────────┐┌─────────────┴─────────────┐
+                             │   LiquidCacheClientExec   ││   LiquidCacheClientExec   │
+                             │    --------------------   ││    --------------------   │
+                             │          server:          ││          server:          │
+                             │  http://localhost:50051,  ││  http://localhost:50051,  │
+                             │      object_stores=[]     ││      object_stores=[]     │
+                             └─────────────┬─────────────┘└─────────────┬─────────────┘
+                             ┌─────────────┴─────────────┐┌─────────────┴─────────────┐
+                             │       DataSourceExec      ││       DataSourceExec      │
+                             │    --------------------   ││    --------------------   │
+                             │          files: 1         ││          files: 1         │
+                             │      format: parquet      ││      format: parquet      │
+                             │                           ││                           │
+                             │         predicate:        ││                           │
+                             │ p_size IN (49, 14, 23, 45,││                           │
+                             │      19, 3, 36, 9) AND    ││                           │
+                             │      p_brand != Brand     ││                           │
+                             │  #45 AND p_type NOT LIKE  ││                           │
+                             │      MEDIUM POLISHED%     ││                           │
+                             └───────────────────────────┘└───────────────────────────┘

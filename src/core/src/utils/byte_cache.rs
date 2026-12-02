@@ -264,6 +264,7 @@ impl ObjectStore for ByteCache {
             meta,
             range,
             attributes: Default::default(),
+            extensions: Default::default(),
         })
     }
 

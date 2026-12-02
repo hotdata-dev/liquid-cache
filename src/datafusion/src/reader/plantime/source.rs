@@ -260,6 +260,10 @@ impl FileSource for LiquidParquetSource {
             parquet_file_reader_factory,
             object_store_url: base_config.object_store_url.clone(),
             reorder_filters: self.reorder_filters(),
+            row_group_range_assignment: self
+                .table_parquet_options
+                .global
+                .row_group_range_assignment,
             enable_bloom_filter: self.bloom_filter_on_read(),
             expr_adapter_factory,
             span: execution_span.map(Arc::new),
