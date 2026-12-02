@@ -286,8 +286,10 @@ impl FileSource for LiquidParquetSource {
     ///
     /// The reader turns each conjunct that can be pushed down into a row filter
     /// and evaluates it on every row, whatever `pushdown_filters` says, so
-    /// those conjuncts hold for every row it returns ([`Self::try_pushdown_filters`]
-    /// accepts the same ones). The rest are used only to prune. `FileScanConfig`
+    /// those conjuncts hold for every row it returns. A conjunct on a partition
+    /// column counts: the reader replaces the column with the file's partition
+    /// value before it builds the row filter. The rest are used only to prune.
+    /// `FileScanConfig`
     /// derives constants and equal columns from this, as it does for
     /// `ParquetSource`, so a plan keeps the same equivalences after its parquet
     /// scan is swapped for this one.
@@ -296,7 +298,10 @@ impl FileSource for LiquidParquetSource {
         let exact = split_conjunction(predicate)
             .into_iter()
             .filter(|expr| {
-                can_expr_be_pushed_down_with_schemas(expr, self.table_schema.file_schema())
+                can_expr_be_pushed_down_with_schemas(
+                    expr,
+                    self.table_schema.schema_without_virtual_columns(),
+                )
             })
             .cloned()
             .collect::<Vec<_>>();

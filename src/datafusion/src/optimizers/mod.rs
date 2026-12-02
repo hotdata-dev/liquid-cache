@@ -1348,6 +1348,60 @@ mod tests {
         );
     }
 
+    /// The same for a filter on a partition column, which the reader applies
+    /// with the file's partition value in the column's place.
+    #[tokio::test]
+    async fn the_liquid_scan_keeps_the_constants_its_partition_filter_makes() {
+        use datafusion::datasource::listing::PartitionedFile;
+        use datafusion::datasource::physical_plan::FileScanConfigBuilder;
+        use datafusion::execution::object_store::ObjectStoreUrl;
+        use datafusion::logical_expr::Operator;
+        use datafusion::physical_expr::expressions::{BinaryExpr, Column, lit};
+        use datafusion::physical_plan::ExecutionPlanProperties;
+
+        let file_schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let region: Arc<dyn PhysicalExpr> = Arc::new(Column::new("region", 1));
+        let predicate = Arc::new(BinaryExpr::new(
+            Arc::clone(&region),
+            Operator::Eq,
+            lit(1i64),
+        ));
+        let table_schema = TableSchema::builder(file_schema)
+            .with_table_partition_cols(vec![Arc::new(Field::new("region", DataType::Int64, false))])
+            .build();
+        let source = ParquetSource::new(table_schema)
+            .with_pushdown_filters(true)
+            .with_predicate(predicate);
+        let mut file = PartitionedFile::new("region=1/t.parquet", 16);
+        file.partition_values = vec![ScalarValue::Int64(Some(1))];
+        let config = FileScanConfigBuilder::new(
+            ObjectStoreUrl::local_filesystem(),
+            Arc::new(source) as Arc<dyn FileSource>,
+        )
+        .with_file(file)
+        .build();
+        let parquet: Arc<dyn ExecutionPlan> = Arc::new(DataSourceExec::new(Arc::new(config)));
+        assert!(
+            parquet
+                .equivalence_properties()
+                .is_expr_constant(&region)
+                .is_some(),
+            "precondition: the parquet scan reports `region` constant"
+        );
+
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let cache = make_cache(tmp_dir.path()).await;
+        let liquid = convert_parquet_scan(&parquet, &cache, ColumnLineages::default(), true)
+            .expect("the scan converts to the liquid source");
+        assert!(
+            liquid
+                .equivalence_properties()
+                .is_expr_constant(&region)
+                .is_some(),
+            "the liquid scan must report `region` constant too"
+        );
+    }
+
     /// The guard at its call site, with an ordinary scan as a positive control, so
     /// deleting it from `convert_parquet_scan` fails a test instead of silently
     /// restoring a plan that cannot execute.
