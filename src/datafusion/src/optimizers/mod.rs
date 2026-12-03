@@ -581,7 +581,8 @@ fn should_bypass_guarded(
 /// `false` if the predicate's stats prove it cannot match (prune it).
 /// Conservative: no predicate, missing/mismatched stats, or any pruning error
 /// keeps files. `table_schema` (file + partition columns) is used so predicates
-/// on partition columns resolve, matching `PartitionedFile::statistics`.
+/// on partition columns resolve, matching `PartitionedFile::statistics`. An `IN`
+/// list counts up to the scan's `max_in_list_size`, as in the reader.
 fn surviving_files(
     src: &ParquetSource,
     table_schema: &SchemaRef,
@@ -592,6 +593,7 @@ fn surviving_files(
     };
     let pruning = match PruningPredicateBuilder::new()
         .with_file_schema(table_schema.clone())
+        .with_max_in_list_size(src.table_parquet_options().global.max_in_list_size)
         .try_build(pred)
     {
         Ok(p) => p,
