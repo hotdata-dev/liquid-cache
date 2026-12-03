@@ -1,9 +1,12 @@
 use std::{collections::VecDeque, fmt, future::Future, sync::Arc};
 
-use arrow_schema::SchemaRef;
+use arrow_schema::{DataType, SchemaRef};
 use datafusion::common::parquet_config::RowGroupRangeAssignment;
 use datafusion::{
-    common::{exec_err, internal_err},
+    common::{
+        exec_err, internal_err,
+        tree_node::{Transformed, TreeNode},
+    },
     datasource::{
         listing::{FileRange, PartitionedFile},
         physical_plan::{
@@ -18,11 +21,14 @@ use datafusion::{
     error::Result,
     execution::object_store::ObjectStoreUrl,
     physical_expr::{
-        DynamicFilterTracking, PhysicalExpr, PhysicalExprSimplifier, projection::ProjectionExprs,
+        DynamicFilterTracking, PhysicalExpr, PhysicalExprSimplifier,
+        expressions::{CastExpr, Column, InListExpr, Literal},
+        projection::ProjectionExprs,
         utils::reassign_expr_columns,
     },
     physical_expr_adapter::{PhysicalExprAdapterFactory, replace_columns_with_literals},
-    physical_optimizer::pruning::{FilePruner, PruningPredicate, build_pruning_predicate},
+    physical_expr_common::physical_expr::snapshot_physical_expr_opt,
+    physical_optimizer::pruning::{FilePruner, PruningPredicate, PruningPredicateBuilder},
     physical_plan::metrics::{Count, ExecutionPlanMetricsSet, MetricBuilder},
 };
 #[cfg(test)]
@@ -70,6 +76,9 @@ pub(crate) struct LiquidMorselizer {
     pub(crate) reorder_filters: bool,
     pub(crate) row_group_range_assignment: RowGroupRangeAssignment,
     pub(crate) enable_bloom_filter: bool,
+    /// `datafusion.execution.parquet.max_in_list_size`: the longest `IN` list
+    /// that row-group pruning reads bounds from.
+    pub(crate) max_in_list_size: usize,
     pub(crate) liquid_cache: LiquidCacheParquetRef,
     pub(crate) expr_adapter_factory: Arc<dyn PhysicalExprAdapterFactory>,
     pub(crate) span: Option<Arc<fastrace::Span>>,
@@ -192,6 +201,7 @@ impl Morselizer for LiquidMorselizer {
                 reorder_filters: self.reorder_filters,
                 row_group_range_assignment: self.row_group_range_assignment,
                 enable_bloom_filter: self.enable_bloom_filter,
+                max_in_list_size: self.max_in_list_size,
                 liquid_cache: self.liquid_cache.clone(),
                 expr_adapter_factory: Arc::clone(&self.expr_adapter_factory),
                 file_identity,
@@ -243,6 +253,7 @@ struct PreparedLiquidOpen {
     reorder_filters: bool,
     row_group_range_assignment: RowGroupRangeAssignment,
     enable_bloom_filter: bool,
+    max_in_list_size: usize,
     liquid_cache: LiquidCacheParquetRef,
     expr_adapter_factory: Arc<dyn PhysicalExprAdapterFactory>,
     file_identity: ParquetFileIdentity,
@@ -408,6 +419,7 @@ fn prepare_and_prune_by_stats(mut loaded: MetadataLoadedLiquidOpen) -> Result<Li
         loaded.prepared.predicate.as_ref(),
         &physical_file_schema,
         &loaded.prepared.metrics.predicate_creation_errors,
+        loaded.prepared.max_in_list_size,
     );
     metadata_timer.stop();
     let builder = ParquetRecordBatchStreamBuilder::new_with_metadata(
@@ -956,10 +968,21 @@ fn create_initial_plan(
     Ok(ParquetAccessPlan::new_all(row_group_count))
 }
 
+/// The row-group and page pruning predicates for `predicate`.
+///
+/// Row-group pruning takes an `IN` list of up to `max_in_list_size` values, as
+/// DataFusion's own parquet reader does. Page pruning stays at DataFusion's
+/// default of 20: DataFusion 56 builds a page filter with another cap only
+/// inside its own crate.
+///
+/// Both prune with [`unwrap_widening_casts_in_in_lists`] applied, so an `IN`
+/// list on a column the file stores in a narrower or other string type keeps
+/// DataFusion's compact form.
 pub(crate) fn build_pruning_predicates(
     predicate: Option<&Arc<dyn PhysicalExpr>>,
     file_schema: &SchemaRef,
     predicate_creation_errors: &Count,
+    max_in_list_size: usize,
 ) -> (
     Option<Arc<PruningPredicate>>,
     Option<Arc<PagePruningAccessPlanFilter>>,
@@ -967,13 +990,131 @@ pub(crate) fn build_pruning_predicates(
     let Some(predicate) = predicate else {
         return (None, None);
     };
-    let pruning_predicate = build_pruning_predicate(
-        Arc::clone(predicate),
-        file_schema,
-        predicate_creation_errors,
-    );
+    let predicate = &unwrap_widening_casts_in_in_lists(predicate, file_schema);
+    let pruning_predicate = PruningPredicateBuilder::new()
+        .with_file_schema(Arc::clone(file_schema))
+        .with_error_counter(predicate_creation_errors)
+        .with_max_in_list_size(max_in_list_size)
+        .build(Arc::clone(predicate));
     let page_pruning_predicate = build_page_pruning_predicate(predicate, file_schema);
     (pruning_predicate, Some(page_pruning_predicate))
+}
+
+/// `predicate` with each `CAST(column AS T) IN (literals)` whose cast only
+/// widens the column rewritten to `column IN (literals as the column's type)`.
+///
+/// The schema adapter casts a column wherever the file's field differs from
+/// the table's: strings as `Utf8` where the table declares `Utf8View`, an
+/// integer column written narrower than the table now declares it, or only
+/// the nullability differing. Under a `max_in_list_size` above 20, DataFusion
+/// prunes a longer `IN` list with one bounds check against the sorted list
+/// only when the list's operand is a bare column, and otherwise with one
+/// comparison per value, which takes seconds over a thousand values across
+/// hundreds of files.
+///
+/// Dynamic filters (a hash join's pushed-down keys, say) are snapshotted
+/// first, as the pruning predicate builder would, so a list inside one is
+/// rewritten too.
+///
+/// The rewrite is exact: each cast it unwraps ([`widens_exactly`]) maps every
+/// value of the column to a distinct value in the same order, and every
+/// member must convert to the column's type and back unchanged, so the
+/// rewritten list matches the rows the cast one does. Any other cast, operand
+/// or list member leaves the list as it is.
+pub(crate) fn unwrap_widening_casts_in_in_lists(
+    predicate: &Arc<dyn PhysicalExpr>,
+    file_schema: &SchemaRef,
+) -> Arc<dyn PhysicalExpr> {
+    let snapshot = snapshot_physical_expr_opt(Arc::clone(predicate)).and_then(|snapshot| {
+        if snapshot.transformed {
+            PhysicalExprSimplifier::new(file_schema).simplify(snapshot.data)
+        } else {
+            Ok(snapshot.data)
+        }
+    });
+    let rewritten = snapshot.and_then(|snapshot| {
+        snapshot.transform_up(|expr| {
+            let Some(list) = expr.downcast_ref::<InListExpr>() else {
+                return Ok(Transformed::no(expr));
+            };
+            let Some(cast) = list.expr().downcast_ref::<CastExpr>() else {
+                return Ok(Transformed::no(expr));
+            };
+            let Some(column) = cast.expr().downcast_ref::<Column>() else {
+                return Ok(Transformed::no(expr));
+            };
+            let column_type = column.data_type(file_schema)?;
+            if !widens_exactly(&column_type, cast.cast_type()) {
+                return Ok(Transformed::no(expr));
+            }
+            let Some(values) = list
+                .list()
+                .iter()
+                .map(|member| {
+                    let original = member.downcast_ref::<Literal>()?.value();
+                    let value = original.cast_to(&column_type).ok()?;
+                    let round_trip = value.cast_to(&original.data_type()).ok()?;
+                    (round_trip == *original)
+                        .then(|| Arc::new(Literal::new(value)) as Arc<dyn PhysicalExpr>)
+                })
+                .collect::<Option<Vec<_>>>()
+            else {
+                return Ok(Transformed::no(expr));
+            };
+            let unwrapped =
+                InListExpr::try_new(Arc::clone(cast.expr()), values, list.negated(), file_schema)?;
+            Ok(Transformed::yes(
+                Arc::new(unwrapped) as Arc<dyn PhysicalExpr>
+            ))
+        })
+    });
+    match rewritten {
+        Ok(rewritten) => rewritten.data,
+        Err(error) => {
+            debug!("Pruning with widening casts left in place: {error}");
+            Arc::clone(predicate)
+        }
+    }
+}
+
+/// Whether casting `from` to `to` maps every value to a distinct value in the
+/// same order: to the same type, between the string types, between the binary
+/// types, and from an integer type to one that holds all of its values.
+fn widens_exactly(from: &DataType, to: &DataType) -> bool {
+    use DataType::*;
+    if from == to {
+        return true;
+    }
+    let string = |t: &DataType| matches!(t, Utf8 | LargeUtf8 | Utf8View);
+    let binary = |t: &DataType| matches!(t, Binary | LargeBinary | BinaryView);
+    let signed_bits = |t: &DataType| match t {
+        Int8 => Some(8),
+        Int16 => Some(16),
+        Int32 => Some(32),
+        Int64 => Some(64),
+        _ => None,
+    };
+    let unsigned_bits = |t: &DataType| match t {
+        UInt8 => Some(8),
+        UInt16 => Some(16),
+        UInt32 => Some(32),
+        UInt64 => Some(64),
+        _ => None,
+    };
+    if string(from) || binary(from) {
+        return (string(from) && string(to)) || (binary(from) && binary(to));
+    }
+    match (
+        signed_bits(from),
+        unsigned_bits(from),
+        signed_bits(to),
+        unsigned_bits(to),
+    ) {
+        (Some(from), _, Some(to), _) => from <= to,
+        (_, Some(from), _, Some(to)) => from <= to,
+        (_, Some(from), Some(to), _) => from < to,
+        _ => false,
+    }
 }
 
 pub(crate) fn build_page_pruning_predicate(
@@ -1000,6 +1141,7 @@ mod tests {
     };
     use datafusion::{
         common::ScalarValue,
+        config::TableParquetOptions,
         datasource::{
             listing::PartitionedFile,
             physical_plan::{
@@ -1011,10 +1153,13 @@ mod tests {
         logical_expr::Operator,
         physical_expr::{
             PhysicalExpr,
-            expressions::{BinaryExpr, Column, Literal},
+            expressions::{
+                BinaryExpr, Column, DynamicFilterPhysicalExpr, Literal, col, in_list, lit,
+            },
             projection::ProjectionExprs,
         },
         physical_expr_adapter::DefaultPhysicalExprAdapterFactory,
+        physical_optimizer::pruning::MAX_IN_LIST_SIZE,
         physical_plan::metrics::ExecutionPlanMetricsSet,
     };
     use futures::StreamExt;
@@ -1256,6 +1401,7 @@ mod tests {
             reorder_filters: false,
             row_group_range_assignment: RowGroupRangeAssignment::default(),
             enable_bloom_filter: true,
+            max_in_list_size: MAX_IN_LIST_SIZE,
             liquid_cache: cache.clone(),
             expr_adapter_factory: Arc::new(DefaultPhysicalExprAdapterFactory),
             span: None,
@@ -1403,6 +1549,7 @@ mod tests {
             reorder_filters: false,
             row_group_range_assignment: RowGroupRangeAssignment::default(),
             enable_bloom_filter: true,
+            max_in_list_size: MAX_IN_LIST_SIZE,
             liquid_cache: Arc::clone(&cache),
             expr_adapter_factory: Arc::new(DefaultPhysicalExprAdapterFactory),
             span: None,
@@ -1423,6 +1570,7 @@ mod tests {
             reorder_filters: false,
             row_group_range_assignment: RowGroupRangeAssignment::default(),
             enable_bloom_filter: true,
+            max_in_list_size: MAX_IN_LIST_SIZE,
             liquid_cache: cache,
             expr_adapter_factory: Arc::new(DefaultPhysicalExprAdapterFactory),
             span: None,
@@ -2137,6 +2285,320 @@ mod tests {
             .create_morselizer(object_store, &base_config, 0)
             .unwrap();
         assert!(morselizer.plan_file(file).is_ok());
+    }
+
+    /// Morsels a scan plans for the two-row-group file under `predicate`, with
+    /// the session's `max_in_list_size` at `max_in_list_size`. The value
+    /// reaches the reader the way a query's does: on the `ParquetSource`'s
+    /// options, which the liquid source copies.
+    async fn morsels_with_in_list_cap(
+        predicate: Arc<dyn PhysicalExpr>,
+        max_in_list_size: usize,
+    ) -> usize {
+        let schema = schema();
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let parquet_path = tmp_dir.path().join("data.parquet");
+        write_two_row_group_file(&parquet_path, Arc::clone(&schema));
+        let file = PartitionedFile::new(
+            "data.parquet",
+            std::fs::metadata(&parquet_path).unwrap().len(),
+        );
+        let mut options = TableParquetOptions::default();
+        options.global.max_in_list_size = max_in_list_size;
+        let parquet_source =
+            ParquetSource::new(Arc::clone(&schema)).with_table_parquet_options(options);
+        let cache = create_test_cache(tmp_dir.path(), usize::MAX, usize::MAX).await;
+        let source = LiquidParquetSource::from_parquet_source(parquet_source, cache)
+            .with_predicate(predicate);
+        let base_config = FileScanConfigBuilder::new(
+            ObjectStoreUrl::local_filesystem(),
+            Arc::new(source.clone()),
+        )
+        .with_file(file.clone())
+        .build();
+        let object_store = Arc::new(LocalFileSystem::new_with_prefix(tmp_dir.path()).unwrap());
+        let morselizer = source
+            .create_morselizer(object_store, &base_config, 0)
+            .unwrap();
+        let morsels = drive_planner(morselizer.plan_file(file).unwrap()).await;
+        let count = morsels.len();
+        let (rows, _) = collect_columns(morsels).await;
+        assert_eq!(
+            rows,
+            vec![4],
+            "the filter keeps the one matching row whatever was pruned"
+        );
+        count
+    }
+
+    /// An `IN` list longer than DataFusion's default of 20 prunes row groups
+    /// when the session raises `max_in_list_size` over its length, and not
+    /// when the session keeps the default.
+    #[tokio::test]
+    async fn row_group_pruning_takes_the_sessions_in_list_cap() {
+        // 25 values: 4, which only the second row group (4..=7) holds, and 24
+        // that neither holds. Under a cap of 25 or more the first row group
+        // (0..=3) has no value of the list and is pruned.
+        let values = std::iter::once(4)
+            .chain(100..124)
+            .map(|v| lit(ScalarValue::Int32(Some(v))))
+            .collect::<Vec<_>>();
+        let predicate = in_list(
+            col("a", schema().as_ref()).unwrap(),
+            values,
+            &false,
+            schema().as_ref(),
+        )
+        .unwrap();
+        assert_eq!(
+            morsels_with_in_list_cap(Arc::clone(&predicate), 32).await,
+            1,
+            "under a cap of 32 the 25-value list prunes the first row group"
+        );
+        assert_eq!(
+            morsels_with_in_list_cap(predicate, MAX_IN_LIST_SIZE).await,
+            2,
+            "under DataFusion's default cap the list prunes nothing"
+        );
+    }
+
+    /// A schema of one string column `s`, stored as `Utf8`.
+    fn utf8_file_schema() -> SchemaRef {
+        Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, true)]))
+    }
+
+    /// `CAST(s AS cast_type) [NOT] IN ('v0000', 'v0001', ...)` over
+    /// `utf8_file_schema`, with `count` members that `member` makes, as the
+    /// schema adapter writes it.
+    fn cast_in_list(
+        cast_type: DataType,
+        member: fn(String) -> ScalarValue,
+        count: usize,
+        negated: bool,
+    ) -> Arc<dyn PhysicalExpr> {
+        let file_schema = utf8_file_schema();
+        let cast = Arc::new(CastExpr::new(
+            col("s", file_schema.as_ref()).unwrap(),
+            cast_type.clone(),
+            None,
+        )) as Arc<dyn PhysicalExpr>;
+        let values = (0..count)
+            .map(|i| lit(member(format!("v{i:04}"))))
+            .collect::<Vec<_>>();
+        let cast_schema = Schema::new(vec![Field::new("s", cast_type, true)]);
+        Arc::new(InListExpr::try_new(cast, values, negated, &cast_schema).unwrap())
+    }
+
+    /// After the unwrap: whether the list's operand is a bare column, its
+    /// members' types, and whether it is negated.
+    fn unwrapped_list(predicate: &Arc<dyn PhysicalExpr>) -> (bool, Vec<DataType>, bool) {
+        let unwrapped = unwrap_widening_casts_in_in_lists(predicate, &utf8_file_schema());
+        let list = unwrapped.downcast_ref::<InListExpr>().unwrap();
+        let bare = list.expr().downcast_ref::<Column>().is_some();
+        let types = list
+            .list()
+            .iter()
+            .map(|member| {
+                member
+                    .downcast_ref::<Literal>()
+                    .unwrap()
+                    .value()
+                    .data_type()
+            })
+            .collect();
+        (bare, types, list.negated())
+    }
+
+    /// A `Utf8` column the adapter casts to `Utf8View` keeps a bare `IN` list,
+    /// its members as `Utf8`, for both `IN` and `NOT IN`.
+    #[test]
+    fn string_casts_are_unwrapped_for_pruning() {
+        for negated in [false, true] {
+            let predicate = cast_in_list(
+                DataType::Utf8View,
+                |v| ScalarValue::Utf8View(Some(v)),
+                3,
+                negated,
+            );
+            assert_eq!(
+                unwrapped_list(&predicate),
+                (true, vec![DataType::Utf8; 3], negated),
+                "negated={negated}"
+            );
+        }
+        let large = cast_in_list(
+            DataType::LargeUtf8,
+            |v| ScalarValue::LargeUtf8(Some(v)),
+            2,
+            false,
+        );
+        assert_eq!(
+            unwrapped_list(&large),
+            (true, vec![DataType::Utf8; 2], false)
+        );
+    }
+
+    /// A NULL member stays NULL, now of the column's type.
+    #[test]
+    fn a_null_member_is_unwrapped_with_the_list() {
+        let file_schema = utf8_file_schema();
+        let cast = Arc::new(CastExpr::new(
+            col("s", file_schema.as_ref()).unwrap(),
+            DataType::Utf8View,
+            None,
+        )) as Arc<dyn PhysicalExpr>;
+        let cast_schema = Schema::new(vec![Field::new("s", DataType::Utf8View, true)]);
+        let predicate = Arc::new(
+            InListExpr::try_new(
+                cast,
+                vec![
+                    lit(ScalarValue::Utf8View(Some("a".to_string()))),
+                    lit(ScalarValue::Utf8View(None)),
+                ],
+                false,
+                &cast_schema,
+            )
+            .unwrap(),
+        ) as Arc<dyn PhysicalExpr>;
+        let unwrapped = unwrap_widening_casts_in_in_lists(&predicate, &file_schema);
+        let list = unwrapped.downcast_ref::<InListExpr>().unwrap();
+        let members = list
+            .list()
+            .iter()
+            .map(|member| member.downcast_ref::<Literal>().unwrap().value().clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            members,
+            vec![
+                ScalarValue::Utf8(Some("a".to_string())),
+                ScalarValue::Utf8(None)
+            ]
+        );
+    }
+
+    /// An `Int32` column the adapter widens to `Int64` keeps a bare `IN` list,
+    /// unless a member does not fit `Int32`.
+    #[test]
+    fn integer_widening_is_unwrapped_when_every_member_fits() {
+        let int_schema: SchemaRef =
+            Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, true)]));
+        let wide_schema = Schema::new(vec![Field::new("a", DataType::Int64, true)]);
+        let widened = |members: Vec<i64>| {
+            let cast = Arc::new(CastExpr::new(
+                col("a", int_schema.as_ref()).unwrap(),
+                DataType::Int64,
+                None,
+            )) as Arc<dyn PhysicalExpr>;
+            let members = members.into_iter().map(lit).collect();
+            let predicate =
+                Arc::new(InListExpr::try_new(cast, members, false, &wide_schema).unwrap())
+                    as Arc<dyn PhysicalExpr>;
+            unwrap_widening_casts_in_in_lists(&predicate, &int_schema)
+        };
+        let unwrapped = widened(vec![1, -2]);
+        let list = unwrapped.downcast_ref::<InListExpr>().unwrap();
+        assert!(list.expr().downcast_ref::<Column>().is_some());
+        assert_eq!(
+            list.list()
+                .iter()
+                .map(|m| m.downcast_ref::<Literal>().unwrap().value().clone())
+                .collect::<Vec<_>>(),
+            vec![ScalarValue::Int32(Some(1)), ScalarValue::Int32(Some(-2))]
+        );
+
+        let unwrapped = widened(vec![1, i64::from(i32::MAX) + 1]);
+        let list = unwrapped.downcast_ref::<InListExpr>().unwrap();
+        assert!(
+            list.expr().downcast_ref::<CastExpr>().is_some(),
+            "a member out of Int32's range keeps the cast"
+        );
+    }
+
+    #[test]
+    fn widens_exactly_only_for_one_to_one_ordered_casts() {
+        use DataType::*;
+        for (from, to) in [
+            (Float64, Float64),
+            (Date32, Date32),
+            (Utf8, Utf8View),
+            (Utf8View, LargeUtf8),
+            (Binary, BinaryView),
+            (Int8, Int64),
+            (UInt16, UInt32),
+            (UInt32, Int64),
+        ] {
+            assert!(widens_exactly(&from, &to), "{from} -> {to}");
+        }
+        for (from, to) in [
+            (Utf8, Binary),
+            (Binary, Utf8),
+            (Int64, Int32),
+            (Int32, UInt64),
+            (UInt32, Int32),
+            (UInt64, Int64),
+            (Int32, Float64),
+            (Float32, Float64),
+            (Date32, Date64),
+            (Utf8, Int32),
+        ] {
+            assert!(!widens_exactly(&from, &to), "{from} -> {to}");
+        }
+    }
+
+    /// A list a dynamic filter holds, as a hash join pushes its keys down, is
+    /// unwrapped too.
+    #[test]
+    fn a_cast_list_inside_a_dynamic_filter_is_unwrapped() {
+        let inner = cast_in_list(
+            DataType::Utf8View,
+            |v| ScalarValue::Utf8View(Some(v)),
+            3,
+            false,
+        );
+        let file_schema = utf8_file_schema();
+        let dynamic = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![col("s", file_schema.as_ref()).unwrap()],
+            inner,
+        )) as Arc<dyn PhysicalExpr>;
+        assert_eq!(
+            unwrapped_list(&dynamic),
+            (true, vec![DataType::Utf8; 3], false)
+        );
+    }
+
+    /// A cast that changes values or their order is left in place.
+    #[test]
+    fn casts_that_change_values_or_order_stay() {
+        let predicate = cast_in_list(
+            DataType::Binary,
+            |v| ScalarValue::Binary(Some(v.into_bytes())),
+            3,
+            false,
+        );
+        let unwrapped = unwrap_widening_casts_in_in_lists(&predicate, &utf8_file_schema());
+        let list = unwrapped.downcast_ref::<InListExpr>().unwrap();
+        assert!(list.expr().downcast_ref::<CastExpr>().is_some());
+    }
+
+    /// Over 20 values, row-group pruning of a cast string list takes
+    /// DataFusion's compact form rather than one comparison per value.
+    #[test]
+    fn a_long_cast_string_list_prunes_in_compact_form() {
+        let predicate = cast_in_list(
+            DataType::Utf8View,
+            |v| ScalarValue::Utf8View(Some(v)),
+            25,
+            false,
+        );
+        let errors = MetricBuilder::new(&ExecutionPlanMetricsSet::new()).counter("errors", 0);
+        let (pruning, _) =
+            build_pruning_predicates(Some(&predicate), &utf8_file_schema(), &errors, 32);
+        let rendered = pruning.unwrap().predicate_expr().to_string();
+        assert!(
+            !rendered.contains(" OR "),
+            "expected the compact form, got {rendered}"
+        );
+        assert_eq!(errors.value(), 0);
     }
 
     // ---- snapshot memory accounting ----

@@ -265,6 +265,7 @@ impl FileSource for LiquidParquetSource {
                 .global
                 .row_group_range_assignment,
             enable_bloom_filter: self.bloom_filter_on_read(),
+            max_in_list_size: self.table_parquet_options.global.max_in_list_size,
             expr_adapter_factory,
             span: execution_span.map(Arc::new),
             lineages: Arc::clone(&self.lineages),
